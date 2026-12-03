@@ -5,9 +5,10 @@
 
 [![Release](https://img.shields.io/badge/release-v2.1.0-0f766e?style=flat-square)](https://github.com/leoworld415/P2PServiceApp/releases/tag/v2.1.0)
 [![Spec](https://img.shields.io/badge/spec-SSD%20v2.1-1e40af?style=flat-square)](docs/SSD_v2.1.md)
-[![Python](https://img.shields.io/badge/python-3.10%2B-3776ab?style=flat-square)](#快速開始-quick-start)
+[![Install Guide](https://img.shields.io/badge/docs-Installation%20Guide-0284c7?style=flat-square)](docs/INSTALLATION.md)
+[![Python](https://img.shields.io/badge/python-3.10%2B-3776ab?style=flat-square)](#installation-guide快速安裝指南)
 [![UI](https://img.shields.io/badge/UI-%E7%B9%81%E9%AB%94%E4%B8%AD%E6%96%87%20%2F%20English-059669?style=flat-square)](#三端介面與核心能力)
-[![Tests](https://img.shields.io/badge/tests-25%20passed-16a34a?style=flat-square)](#執行自動化測試)
+[![Tests](https://img.shields.io/badge/tests-25%20passed-16a34a?style=flat-square)](#3-執行自動化測試)
 
 ---
 
@@ -73,26 +74,44 @@ flowchart LR
 
 ---
 
-## 快速開始 (Quick Start)
+## Installation Guide（快速安裝指南）
 
-需要 **Python 3.10 或以上**。
+> 完整步驟（包含 Windows / macOS / Linux、手動 QR 配對、多技師啟動、區網 TLS 部署與排錯）請參閱 **[完整安裝指南 `docs/INSTALLATION.md`](docs/INSTALLATION.md)**。
 
-### 1. 建立虛擬環境並安裝依賴
+### 環境需求
+- **Python 3.10 或以上**（建議 3.12，Windows 安裝時請勾選 `Add python.exe to PATH`）
+- **Git**（或直接自 [Releases](https://github.com/leoworld415/P2PServiceApp/releases) 下載原始碼 ZIP）
+
+### 1. 下載專案並安裝依賴
+
+**Windows (PowerShell / CMD)：**
 
 ```powershell
+git clone https://github.com/leoworld415/P2PServiceApp.git
+cd P2PServiceApp
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-### 2. 一鍵啟動三端（Windows）
+**Linux / macOS：**
 
-雙擊或於終端機執行 [`start_all.bat`](start_all.bat)（自動執行 [`bootstrap_demo.py`](bootstrap_demo.py) 完成 Phase 0 配對，並啟動 Node R / Node A / Node B）：
+```bash
+git clone https://github.com/leoworld415/P2PServiceApp.git
+cd P2PServiceApp
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+### 2. 一鍵啟動三端（含自動 Phase 0 配對）
+
+**Windows（雙擊或在終端機執行，免改 PowerShell ExecutionPolicy）：**
 
 ```powershell
 .\start_all.bat
 ```
 
-*(PowerShell 亦可使用：`powershell -ExecutionPolicy Bypass -File .\start_all.ps1`)*
+*(PowerShell 備用：`powershell -ExecutionPolicy Bypass -File .\start_all.ps1`)*
 
 啟動後開啟瀏覽器：
 - **Node A（技師端網站）**：`http://127.0.0.1:8001`
@@ -100,7 +119,7 @@ python -m venv .venv
 - **Node R（盲遞中繼健康檢查）**：`http://127.0.0.1:8000/api/v2/health`
 
 <details>
-<summary>進階：啟動第二位技師（測試手動 QR / JSON 配對與收據隔離）或於 Linux / macOS 手動啟動</summary>
+<summary>進階：Linux / macOS 手動啟動，或啟動第二位技師測試手動 QR / JSON 配對</summary>
 
 ```bash
 # 1. 完成 Phase 0 初始化與預設配對
@@ -154,7 +173,8 @@ P2PServiceApp/
 ├── README.md                    # 專案首頁與完整操作指南
 ├── CHANGELOG.md                 # 版本更新紀錄（v2.1.0）
 ├── docs/
-│   └── SSD_v2.1.md              # 系統規格與時序文件 v2.1
+│   ├── SSD_v2.1.md              # 系統規格與時序文件 v2.1
+│   └── INSTALLATION.md          # 完整安裝、配對、區網部署與排錯指南
 ├── shared/
 │   ├── __init__.py
 │   └── crypto_v21.py            # JCS、BIP-39 HKDF、Ed25519、X25519+XChaCha20-Poly1305、HALF_UP
@@ -191,6 +211,7 @@ P2PServiceApp/
 
 ## 相關文件
 
+- [完整安裝與部署指南 Installation Guide](docs/INSTALLATION.md)
 - [系統規格書 SSD v2.1](docs/SSD_v2.1.md)
 - [版本更新紀錄 CHANGELOG](CHANGELOG.md)
 - [Node R 詳細安裝與部署說明](node-r/README.md)

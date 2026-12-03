@@ -17,7 +17,8 @@ All notable changes to **P2PServiceApp** are documented in this file.
 - **Node B — Boss Authority Site (`node-b/`)**:
   - Local FastAPI + SQLite WAL backend (`Port 8002`) implementing SSD v2.1 §7.3 schema (`master_ledger`, `therapist_chain_state`, `boss_settlements`, `catalog_items`).
   - Executive bilingual dashboard (**繁體中文 / English** toggle) with Fetch → Decrypt → Verify → Audit → Purge workflow, ordered `(device_id, seq_no ASC)` anti-cheat engine (`PENDING_GAP`, `HASH_BROKEN`, `CLOCK_SKEW`, `DUPLICATE_REVERSAL`, `OVER_REVERSAL`, `HIGH_REVERSAL`), Node R clock anomaly alert (`> ±120s`), signed catalog publishing, encrypted personal settlement receipts bound to `up_to_seq_no`, therapist whitelist & instant revocation, daily/weekly/monthly reports + CSV export, BIP-39 mnemonic recovery, and zero-knowledge encrypted backup export/restore.
-- **Launchers & Integration Suite**:
+- **Launchers, Documentation & Integration Suite**:
+  - `docs/INSTALLATION.md` full step-by-step installation, manual pairing, LAN/TLS deployment, and troubleshooting guide.
   - `bootstrap_demo.py`, `start_all.bat`, `start_all.ps1`, and unified root `requirements.txt`.
   - `tests/test_closed_loop.py` verifying all 5 SSD v2.1 closed loops and anti-cheat scenarios.
 
