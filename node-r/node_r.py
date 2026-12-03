@@ -42,11 +42,14 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import html
+import io
 import ipaddress
 import json
 import logging
 import os
 import shutil
+import socket
 import sqlite3
 import sys
 import time
@@ -67,7 +70,7 @@ from fastapi import (
     Request,
     status,
 )
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 log = logging.getLogger("node_r")
@@ -619,6 +622,128 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return auth
 
         return _inner
+
+    def _detect_portal_host(request: Request) -> str:
+        req_host = (request.url.hostname or "").strip()
+        if req_host and req_host not in {"127.0.0.1", "localhost", "0.0.0.0", "::1"}:
+            return req_host
+        rfc1918 = (
+            ipaddress.ip_network("192.168.0.0/16"),
+            ipaddress.ip_network("10.0.0.0/8"),
+            ipaddress.ip_network("172.16.0.0/12"),
+        )
+        found: list[str] = []
+        for probe in ("192.168.1.1", "10.0.0.1", "172.16.0.1"):
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.connect((probe, 80))
+                ip = s.getsockname()[0]
+                if any(ipaddress.ip_address(ip) in net for net in rfc1918) and ip not in found:
+                    found.append(ip)
+            except OSError:
+                continue
+            finally:
+                s.close()
+        for prefix in ("192.168.", "10.", "172."):
+            for ip in found:
+                if ip.startswith(prefix):
+                    return ip
+        return found[0] if found else (req_host or "127.0.0.1")
+
+    def _qr_svg(url: str) -> str:
+        try:
+            import segno
+
+            buf = io.BytesIO()
+            segno.make(url, error="m").save(
+                buf, kind="svg", xmldecl=False, scale=5, border=2, dark="#0f172a", light="#ffffff"
+            )
+            return buf.getvalue().decode("utf-8")
+        except Exception:
+            return ""
+
+    @app.get("/", response_class=HTMLResponse)
+    def store_portal(request: Request) -> HTMLResponse:
+        """非技術人員友善入口頁：顯示門市區網 IP 與 Node A / Node B 手機掃碼 QR Code。"""
+        host_ip = _detect_portal_host(request)
+        scheme = request.url.scheme or "http"
+        node_a_port = _env_int("NODE_A_PORT", 8001)
+        node_b_port = _env_int("NODE_B_PORT", 8002)
+        node_a_url = f"{scheme}://{host_ip}:{node_a_port}"
+        node_b_url = f"{scheme}://{host_ip}:{node_b_port}"
+        relay_port = request.url.port or (443 if scheme == "https" else 80)
+        relay_url = f"{scheme}://{host_ip}:{relay_port}"
+
+        qr_a = _qr_svg(node_a_url)
+        qr_b = _qr_svg(node_b_url)
+        page = f"""<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>P2PServiceApp · 門市掃碼連線首頁</title>
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Microsoft JhengHei", sans-serif; background: #f1f5f9; color: #0f172a; }}
+  .wrap {{ max-width: 920px; margin: 0 auto; padding: 28px 18px 48px; }}
+  .hero {{ background: linear-gradient(135deg, #0f172a 0%, #0f766e 100%); color: #fff; padding: 24px; border-radius: 18px; margin-bottom: 20px; }}
+  .hero h1 {{ margin: 0 0 6px; font-size: 1.45rem; }}
+  .hero p {{ margin: 0; opacity: 0.9; font-size: 0.95rem; }}
+  .ip-pill {{ display: inline-block; margin-top: 12px; background: rgba(255,255,255,0.16); padding: 6px 14px; border-radius: 999px; font-family: monospace; font-size: 0.92rem; }}
+  .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px; }}
+  .card {{ background: #fff; border: 1px solid #dbe3ec; border-radius: 16px; padding: 22px; text-align: center; box-shadow: 0 6px 20px rgba(15,23,42,0.06); }}
+  .tag {{ display: inline-block; padding: 4px 12px; border-radius: 999px; font-size: 0.78rem; font-weight: 700; margin-bottom: 8px; }}
+  .tag-a {{ background: #ccfbf1; color: #0f766e; }}
+  .tag-b {{ background: #dcfce7; color: #166534; }}
+  .card h2 {{ margin: 4px 0 6px; font-size: 1.2rem; }}
+  .card p {{ margin: 0 0 14px; color: #475569; font-size: 0.88rem; }}
+  .qr {{ display: flex; justify-content: center; padding: 12px; background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; margin-bottom: 14px; }}
+  .qr svg {{ max-width: 210px; height: auto; }}
+  .url {{ display: block; font-family: monospace; font-size: 0.9rem; color: #0f766e; margin-bottom: 14px; word-break: break-all; }}
+  .btn {{ display: inline-block; padding: 11px 20px; border-radius: 10px; text-decoration: none; font-weight: 700; color: #fff; background: #0f766e; }}
+  .btn-b {{ background: #0f3d3e; }}
+  .steps {{ background: #fff; border: 1px solid #dbe3ec; border-radius: 16px; padding: 18px 22px; margin-top: 20px; font-size: 0.9rem; color: #334155; }}
+  .steps h3 {{ margin: 0 0 8px; font-size: 1rem; color: #0f172a; }}
+  .steps ol {{ margin: 0; padding-left: 20px; line-height: 1.8; }}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hero">
+      <h1>P2PServiceApp · 門市連線首頁 (Store Portal)</h1>
+      <p>員工與老闆手機完全免安裝 App — 連上店內 Wi-Fi 後直接掃描下方 QR Code 即可使用！</p>
+      <div class="ip-pill">Node R 區網位址：{html.escape(relay_url)}</div>
+    </div>
+    <div class="grid">
+      <div class="card">
+        <span class="tag tag-a">NODE A · 技師手機</span>
+        <h2>技師工作台 / Therapist Site</h2>
+        <p>離線記帳、客戶核對螢幕、沖銷單與個人回佣對帳</p>
+        <div class="qr">{qr_a}</div>
+        <a class="url" href="{html.escape(node_a_url)}" target="_blank">{html.escape(node_a_url)}</a>
+        <a class="btn" href="{html.escape(node_a_url)}" target="_blank">直接開啟 Node A</a>
+      </div>
+      <div class="card">
+        <span class="tag tag-b">NODE B · 老闆手機</span>
+        <h2>老闆總控台 / Boss Site</h2>
+        <p>拉取對帳、防弊稽核、發放結算收據、目錄與報表</p>
+        <div class="qr">{qr_b}</div>
+        <a class="url" href="{html.escape(node_b_url)}" target="_blank">{html.escape(node_b_url)}</a>
+        <a class="btn btn-b" href="{html.escape(node_b_url)}" target="_blank">直接開啟 Node B</a>
+      </div>
+    </div>
+    <div class="steps">
+      <h3>手機使用只要 3 步驟（Zero-Install for Phones）</h3>
+      <ol>
+        <li>確認手機已連上<strong>與這台店內電腦相同的 Wi-Fi</strong>。</li>
+        <li>用手機相機掃描上方的 <strong>Node A（技師）</strong> 或 <strong>Node B（老闆）</strong> QR Code 直接開啟網頁。</li>
+        <li>點瀏覽器選單的<strong>「加入主畫面 / Add to Home Screen」</strong>，下次就像一般 App 一樣一鍵打開！</li>
+      </ol>
+    </div>
+  </div>
+</body>
+</html>"""
+        return HTMLResponse(content=page)
 
     @app.get("/api/v2/health")
     def health_check(request: Request) -> dict[str, Any]:

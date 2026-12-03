@@ -6,9 +6,9 @@
 [![Release](https://img.shields.io/badge/release-v2.1.0-0f766e?style=flat-square)](https://github.com/leoworld415/P2PServiceApp/releases/tag/v2.1.0)
 [![Spec](https://img.shields.io/badge/spec-SSD%20v2.1-1e40af?style=flat-square)](docs/SSD_v2.1.md)
 [![Install Guide](https://img.shields.io/badge/docs-Installation%20Guide-0284c7?style=flat-square)](docs/INSTALLATION.md)
-[![Python](https://img.shields.io/badge/python-3.10%2B-3776ab?style=flat-square)](#installation-guide快速安裝指南)
+[![Python](https://img.shields.io/badge/python-3.10%2B-3776ab?style=flat-square)](#installation-guide新手-3-步驟安裝--完全免打指令)
 [![UI](https://img.shields.io/badge/UI-%E7%B9%81%E9%AB%94%E4%B8%AD%E6%96%87%20%2F%20English-059669?style=flat-square)](#三端介面與核心能力)
-[![Tests](https://img.shields.io/badge/tests-25%20passed-16a34a?style=flat-square)](#3-執行自動化測試)
+[![Tests](https://img.shields.io/badge/tests-26%20passed-16a34a?style=flat-square)](#installation-guide新手-3-步驟安裝--完全免打指令)
 
 ---
 
@@ -74,81 +74,42 @@ flowchart LR
 
 ---
 
-## Installation Guide（快速安裝指南）
+## Installation Guide（新手 3 步驟安裝 — 完全免打指令！）
 
-> 完整步驟（包含 Windows / macOS / Linux、手動 QR 配對、多技師啟動、區網 TLS 部署與排錯）請參閱 **[完整安裝指南 `docs/INSTALLATION.md`](docs/INSTALLATION.md)**。
+> 無 IT 背景也能直接上手！詳細圖文步驟、多電腦安裝與防火牆開埠 Q&A 請參閱 **[完整安裝指南 `docs/INSTALLATION.md`](docs/INSTALLATION.md)**。
 
-### 環境需求
-- **Python 3.10 或以上**（建議 3.12，Windows 安裝時請勾選 `Add python.exe to PATH`）
-- **Git**（或直接自 [Releases](https://github.com/leoworld415/P2PServiceApp/releases) 下載原始碼 ZIP）
+### 店內電腦設定（只需設定一次，手機完全免安裝 App）
 
-### 1. 下載專案並安裝依賴
+1. **安裝 Python 3.10+**：前往 [python.org](https://www.python.org/downloads/windows/) 下載安裝（畫面下方務必勾選 **`Add python.exe to PATH`**）。
+2. **一鍵安裝並啟動**：下載並解壓本專案後，直接**雙擊 [`install_and_start_all.bat`](install_and_start_all.bat)**：
+   - 自動安裝所有依賴套件、自動偵測店內電腦區網 IP（Node R）、自動完成配對，並自動在瀏覽器打開 **「門市掃碼連線首頁」**（`http://<NODE_R_IP>:8000/`）！
+   - 若手機掃碼連不上，對 **[`open_firewall_ports.bat`](open_firewall_ports.bat)** 點右鍵 →「以系統管理員身分執行」一鍵放行私人區網埠號。
+3. **員工與老闆手機掃 QR Code**：連上店內 Wi-Fi 後，用手機相機掃描店內電腦畫面上的 **Node A（技師）** 或 **Node B（老闆）** QR Code，點「加入主畫面」即可像 App 一樣直接使用！
 
-**Windows (PowerShell / CMD)：**
+> **獨立安裝在其他 Windows 電腦**：直接雙擊 **[`start_node_a.bat`](start_node_a.bat)**（技師電腦）或 **[`start_node_b.bat`](start_node_b.bat)**（老闆電腦），依畫面輸入店內電腦 Node R 的 IP 即可，完全不需輸入指令。
 
-```powershell
-git clone https://github.com/leoworld415/P2PServiceApp.git
-cd P2PServiceApp
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
-
-**Linux / macOS：**
+<details>
+<summary>開發者 / Linux / macOS 手動指令與自動化測試（25 項）</summary>
 
 ```bash
-git clone https://github.com/leoworld415/P2PServiceApp.git
-cd P2PServiceApp
+# 1. 建立虛擬環境並安裝依賴
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-```
 
-### 2. 一鍵啟動三端（自動偵測並指向 Node R 區網 IP）
-
-**Windows（雙擊或在終端機執行，免改 PowerShell ExecutionPolicy）：**
-
-```powershell
-# 自動偵測本機區網 IP 作為 Node R 位址並完成 Phase 0 配對：
-.\start_all.bat
-
-# 或明確指定 Node R 的區網 IP（例如 192.168.1.10）：
-.\start_all.bat 192.168.1.10
-```
-
-*(PowerShell 備用：`powershell -ExecutionPolicy Bypass -File .\start_all.ps1 -RelayIp 192.168.1.10`)*
-
-啟動後，Node A 與 Node B 會自動指向 `http://<NODE_R_IP>:8000`，同區網手機與電腦可直接開啟：
-- **Node A（技師端網站）**：`http://<NODE_R_IP>:8001`
-- **Node B（老闆總控台）**：`http://<NODE_R_IP>:8002`
-- **Node R（盲遞中繼健康檢查）**：`http://<NODE_R_IP>:8000/api/v2/health`
-
-<details>
-<summary>進階：Linux / macOS 多機區網手動啟動，或啟動第二位技師測試手動 QR / JSON 配對</summary>
-
-假設 Node R 筆電區網 IP 為 `192.168.1.10`：
-
-```bash
-# 1. （選用）完成 Phase 0 初始化與預設配對，指向 Node R IP
+# 2. 完成 Phase 0 初始化並指向 Node R 區網 IP（例如 192.168.1.10）
 python bootstrap_demo.py --relay-url http://192.168.1.10:8000
 
-# 2. 分別啟動三端（Node A / Node B 必須指向 Node R IP）
+# 3. 分別啟動三端
 python node-r/node_r.py serve --host 0.0.0.0 --port 8000 --db data/node_r.db
 python node-a/app.py --host 0.0.0.0 --port 8001 --db data/node_a.db --relay-url http://192.168.1.10:8000
 python node-b/app.py --host 0.0.0.0 --port 8002 --db data/node_b.db --relay-url http://192.168.1.10:8000
 
-# 3. 選用：再啟動第二位技師 Node A2（手動於 Node B「裝置與配對」頁配對）
-python node-a/app.py --host 0.0.0.0 --port 8003 --db data/node_a2.db --device-id T1002 --name "技師小琳" --relay-url http://192.168.1.10:8000
+# 4. 執行完整自動化測試（25 passed）
+pytest -v node-r/test_node_r.py tests/test_closed_loop.py
 ```
 
 </details>
-
-### 3. 執行自動化測試
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest -v node-r\test_node_r.py tests\test_closed_loop.py
-```
-
-目前包含 **25 項自動化測試**（19 項原 Node R 安全與冪等測試 + 6 項 SSD v2.1 密碼學、完整五大閉環、收據隔離、防弊偵測、即時撤銷與災難復原整合測試）。
 
 ---
 
@@ -198,9 +159,13 @@ P2PServiceApp/
 │   └── static/                  # index.html, styles.css, app.js
 ├── tests/
 │   └── test_closed_loop.py      # 五大閉環與防弊整合測試（6 項）
-├── bootstrap_demo.py            # Phase 0 本機初始化與公鑰配對工具
-├── start_all.bat                # Windows 一鍵啟動器（免改 ExecutionPolicy）
-├── start_all.ps1                # PowerShell 一鍵啟動器
+├── bootstrap_demo.py            # Phase 0 初始化與自動偵測區網 IP 配對工具
+├── install_and_start_all.bat    # Windows 一鍵全自動安裝＋啟動＋開啟掃碼首頁（新手首選）
+├── start_node_a.bat             # Windows 技師端獨立雙擊啟動器（免打指令）
+├── start_node_b.bat             # Windows 老闆端獨立雙擊啟動器（免打指令）
+├── open_firewall_ports.bat      # Windows 右鍵管理員一鍵開放私人區網防火牆埠號
+├── start_all.bat                # Windows 進階啟動器（可指定 IP 與 --no-bootstrap）
+├── start_all.ps1                # PowerShell 啟動器
 └── requirements.txt             # 統一 Python 依賴清單
 ```
 

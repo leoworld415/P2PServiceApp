@@ -1,0 +1,8 @@
+{
+  "name": "P2PServiceApp · 老闆總控台 (Node B)",
+  "short_name": "老闆 Node B",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f1f5f9",
+  "theme_color": "#0f3d3e"
+}

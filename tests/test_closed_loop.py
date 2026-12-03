@@ -488,3 +488,20 @@ def test_out_of_order_pending_gap_then_heals_and_hash_broken(network):
             conn.execute("SELECT audit_flags FROM master_ledger WHERE record_id='R3'").fetchone()["audit_flags"]
         )
         assert "HASH_BROKEN" in flags_r3
+
+
+def test_node_r_store_qr_portal_and_pwa_manifests(network):
+    r_portal = network["r"].get("/")
+    assert r_portal.status_code == 200
+    assert "P2PServiceApp" in r_portal.text
+    assert ":8001" in r_portal.text
+    assert ":8002" in r_portal.text
+    assert "<svg" in r_portal.text
+
+    m_a = network["a1"].get("/static/manifest.json")
+    assert m_a.status_code == 200
+    assert m_a.json()["display"] == "standalone"
+
+    m_b = network["b"].get("/static/manifest.json")
+    assert m_b.status_code == 200
+    assert m_b.json()["display"] == "standalone"
