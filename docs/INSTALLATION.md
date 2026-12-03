@@ -204,14 +204,93 @@ New-NetFirewallRule -DisplayName "P2PServiceApp LAN (8000-8002)" -Direction Inbo
 
 ---
 
-## 9. 常見問題排解 (Troubleshooting)
+## 9. 常見問題排解與 Q&A (Troubleshooting & Q&A)
+
+### Q1：如何開放本機埠號（Open Local Machine Ports：`8000`、`8001`、`8002` / `8443`）讓店內手機與其他電腦連線？
+
+> **安全提醒**：本系統為純店內區網架構，**切勿在路由器設定外網 Port Forwarding**；只需在執行 Node R / Node A / Node B 的電腦上，對 **私人區網（Private Network）** 開放對應埠號即可。
+
+#### Windows 10 / 11
+
+**第一步：確認 Wi-Fi / 網路設定檔為「私人網路（Private）」**
+1. 開啟 **設定（Settings）** → **網路和網際網路（Network & internet）** → 點選目前連線的 **Wi-Fi / 乙太網路**。
+2. 將網路設定檔類型設為 **私人網路（Private network）**（若維持在「公用網路」，下列私人規則不會生效）。
+
+**第二步（方法 A — 推薦）：以系統管理員身分開啟 PowerShell 執行一行指令**
+
+```powershell
+# 僅對私人區網放行 Node R (8000)、Node A (8001)、Node B (8002) 與 TLS (8443)
+New-NetFirewallRule -DisplayName "P2PServiceApp LAN Ports" `
+  -Direction Inbound -Protocol TCP -LocalPort 8000,8001,8002,8443 `
+  -Profile Private -Action Allow
+
+# （選用）若要多開其他技師端埠號（例如 8003-8010）：
+New-NetFirewallRule -DisplayName "P2PServiceApp Extra Therapists" `
+  -Direction Inbound -Protocol TCP -LocalPort 8003-8010 `
+  -Profile Private -Action Allow
+```
+
+查看或移除已建立的規則：
+
+```powershell
+# 查看規則
+Get-NetFirewallRule -DisplayName "P2PServiceApp*" | Format-Table DisplayName, Enabled, Profile, Action
+
+# 如需移除規則
+Remove-NetFirewallRule -DisplayName "P2PServiceApp LAN Ports"
+```
+
+**第二步（方法 B — 圖形介面 GUI）**
+1. 按 `Win + R` 輸入 `wf.msc` 開啟 **Windows Defender 防火牆與進階安全性**。
+2. 點選左側 **輸入規則（Inbound Rules）** → 右側 **新增規則（New Rule...）**。
+3. 選擇 **連接埠（Port）** → 下一步 → 選 **TCP** → **特定本機連接埠** 輸入 `8000-8002, 8443` → 下一步。
+4. 選擇 **允許連線（Allow the connection）** → 下一步。
+5. 套用設定檔 **只勾選「私人（Private）」**（取消勾選「公用」）→ 下一步。
+6. 名稱輸入 `P2PServiceApp LAN Ports` → 按 **完成**。
+
+#### Ubuntu / Linux（UFW 防火牆）
+
+建議限制僅允許店內子網（例如 `192.168.1.0/24`）存取：
+
+```bash
+sudo ufw allow from 192.168.1.0/24 to any port 8000 proto tcp comment 'Node R HTTP'
+sudo ufw allow from 192.168.1.0/24 to any port 8443 proto tcp comment 'Node R HTTPS'
+sudo ufw allow from 192.168.1.0/24 to any port 8001:8002 proto tcp comment 'Node A & B Sites'
+sudo ufw status numbered
+```
+
+#### macOS
+
+1. 前往 **系統設定（System Settings）** → **網路（Network）** → **防火牆（Firewall）**。
+2. 若防火牆已開啟，點選 **選項（Options...）**，確認未勾選「封鎖所有連入連線」，並將 `python3` 設為 **允許連入連線（Allow incoming connections）**。
+
+#### 驗證本機埠號是否成功監聽與開放
+
+```powershell
+# Windows：確認服務確實監聽在 0.0.0.0:8000/8001/8002（而非只監聽 127.0.0.1）
+netstat -ano | findstr ":8000 :8001 :8002"
+
+# 在店內另一台 Windows 電腦測試連線（將 192.168.1.10 換成實際 Node R IP）：
+Test-NetConnection -ComputerName 192.168.1.10 -Port 8000
+```
+
+```bash
+# Linux / macOS：確認監聽狀態與健康檢查
+ss -tlnp | grep -E '8000|8001|8002'
+curl http://192.168.1.10:8000/api/v2/health
+```
+
+---
+
+### Q2：其他常見錯誤與排解
 
 | 問題 | 原因與解法 |
 | :--- | :--- |
-| 手機或另一台電腦無法連到 Node R / Node A / Node B | 確認啟動時 `--host` 為 `0.0.0.0`（不可只綁 `127.0.0.1`）、Node A/B 的 `Node R 位址` 為 `http://<NODE_R_IP>:8000`，且 Windows 防火牆已於私人網路放行 `8000-8002`。 |
+| 手機或另一台電腦無法連到 Node R / Node A / Node B | 1) 確認啟動時 `--host` 為 `0.0.0.0`（不可只綁 `127.0.0.1`）<br>2) 確認 Node A/B 的 `Node R 位址` 為 `http://<NODE_R_IP>:8000`<br>3) 依上方 **Q1** 在私人網路放行本機埠號 `8000-8002`（並確認 Wi-Fi 不是「公用網路」）。 |
+| 埠號 `8000 / 8001 / 8002` 已被其他程式佔用 | Windows 可用 `netstat -ano \| findstr ":8000"` 查出 PID 並關閉佔用程式，或改以 `--port` 指定其他埠號。 |
 | 原本資料夾裡寫了舊的 `127.0.0.1` | 啟動時傳入 `--relay-url http://<NODE_R_IP>:8000` 會自動更新本地設定；也可直接在 Node A「裝置配對」或 Node B「裝置與配對」頁修改並儲存。 |
 | Windows 執行 `.\start_all.ps1` 出現 `已停用指令碼執行` | 改用 `.\start_all.bat`，或執行 `powershell -ExecutionPolicy Bypass -File .\start_all.ps1`。 |
 | 上傳時回傳 `401 device not registered` | 該技師尚未在 Node R 白名單登記，請於 Node B「裝置與配對」頁核准並同步，或執行 `bootstrap_demo.py --relay-url http://<NODE_R_IP>:8000`。 |
-| 上傳時回傳 `403 client address not allowed` | 來源 IP 不在 `NODE_R_ALLOWED_CIDRS` 私有網段內，請確認手機已連線至店內同一個區域網路 Wi-Fi。 |
+| 上傳時回傳 `403 client address not allowed` | 來源 IP 不在 `NODE_R_ALLOWED_CIDRS` 私有網段內，請確認手機已連線至店內同一個區域網路 Wi-Fi（若開啟 VPN 請關閉）。 |
 | 上傳時回傳 `403 device revoked` | 該技師已被老闆撤銷權限；如需恢復請於 Node B 點選「恢復啟用」。 |
 | 想要完全重置示範資料 | 關閉三個伺服器視窗，刪除 `data/` 資料夾後重新執行 `.\start_all.bat`。 |
