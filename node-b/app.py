@@ -1,0 +1,1524 @@
+#!/usr/bin/env python3
+"""Node B — Boss Authority & Dashboard Site Backend (FastAPI + SQLite WAL + SSD v2.1).
+
+Provides:
+- BIP-39 24-word mnemonic -> HKDF-SHA256 deterministic Boss keys (Ed25519, X25519, Backup AEAD)
+- Fetch -> X25519 Decrypt -> Ed25519 Verify -> Inner/Outer Device ID Check -> Idempotent Persist -> Purge
+- Ordered (device_id, seq_no ASC) hash-chain & anti-cheat audit engine:
+  PENDING_GAP, HASH_BROKEN, CLOCK_SKEW, DUPLICATE_REVERSAL, OVER_REVERSAL, HIGH_REVERSAL
+- Node R system clock anomaly detection (>±120s alert)
+- Signed Service Catalog management & publishing to Node R
+- Encrypted personal Settlement Receipt issuance (bound to up_to_seq_no & settled_balance_cents)
+- Therapist whitelist registration & immediate revocation via Node R /api/v2/admin/devices
+- Daily / Weekly / Monthly analytics reports + CSV export
+- Zero-knowledge encrypted backup snapshot export & restore (XChaCha20-Poly1305)
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import csv
+import io
+import json
+import os
+import sqlite3
+import sys
+import time
+import uuid
+from collections import defaultdict
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Generator
+
+import httpx
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, PlainTextResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from shared.crypto_v21 import (  # noqa: E402
+    CryptoError,
+    GENESIS_HASH,
+    build_signed_headers,
+    calculate_commission_cents,
+    decrypt_backup_snapshot,
+    derive_boss_keys_from_mnemonic,
+    ed25519_sign_hex,
+    encrypt_backup_snapshot,
+    generate_boss_mnemonic,
+    jcs_canonicalize,
+    make_qr_svg,
+    open_envelope,
+    seal_envelope,
+    verify_relay_receipt,
+)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+DEFAULT_STARTER_CATALOG = [
+    ("SVC-BODY-60", "全身指壓按摩 / Full Body Massage (60m)", 60, 12000, "PERCENTAGE_BPS", 3500),
+    ("SVC-OIL-90", "精油舒壓療程 / Aroma Oil Therapy (90m)", 90, 18000, "PERCENTAGE_BPS", 4000),
+    ("SVC-FOOT-45", "足底反射調理 / Foot Reflexology (45m)", 45, 7500, "PERCENTAGE_BPS", 3500),
+    ("SVC-NECK-30", "肩頸深層放鬆 / Neck & Shoulder Relief (30m)", 30, 5500, "FIXED_CENTS", 2000),
+]
+
+
+def _env(name: str, default: str) -> str:
+    v = os.environ.get(name)
+    return default if v is None or v == "" else v
+
+
+def _env_int(name: str, default: int) -> int:
+    v = os.environ.get(name)
+    return default if v is None or v == "" else int(v)
+
+
+@dataclass
+class NodeBSettings:
+    db_path: str = field(default_factory=lambda: _env("NODE_B_DB", "data/node_b.db"))
+    host: str = field(default_factory=lambda: _env("NODE_B_HOST", "127.0.0.1"))
+    port: int = field(default_factory=lambda: _env_int("NODE_B_PORT", 8002))
+    default_device_id: str = field(default_factory=lambda: _env("NODE_B_DEVICE_ID", "BOSS_01"))
+    default_shop_name: str = field(default_factory=lambda: _env("NODE_B_SHOP_NAME", "禪意養生館 · Zen Salon"))
+    default_relay_url: str = field(default_factory=lambda: _env("NODE_R_URL", "http://127.0.0.1:8000"))
+    clock_skew_record_threshold_sec: int = 600
+    relay_clock_anomaly_threshold_sec: int = 120
+    http_transport: httpx.BaseTransport | None = None
+
+
+@contextmanager
+def connect(db_path: str) -> Generator[sqlite3.Connection, None, None]:
+    parent = os.path.dirname(os.path.abspath(db_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    conn = sqlite3.connect(db_path, timeout=5.0)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _get_cfg(conn: sqlite3.Connection, key: str, default: str = "") -> str:
+    row = conn.execute("SELECT value FROM node_config WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row is not None else default
+
+
+def _set_cfg(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO node_config (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """,
+        (key, value),
+    )
+
+
+def _apply_boss_keys(conn: sqlite3.Connection, mnemonic_phrase: str) -> None:
+    keys = derive_boss_keys_from_mnemonic(mnemonic_phrase)
+    _set_cfg(conn, "mnemonic", keys.mnemonic)
+    _set_cfg(conn, "sign_sk_hex", keys.sign_sk_hex)
+    _set_cfg(conn, "verify_pub_hex", keys.verify_pub_hex)
+    _set_cfg(conn, "encrypt_sk_hex", keys.encrypt_sk_hex)
+    _set_cfg(conn, "encrypt_pub_hex", keys.encrypt_pub_hex)
+    _set_cfg(conn, "backup_key_hex", keys.backup_key_hex)
+
+
+def init_db(settings: NodeBSettings) -> None:
+    with connect(settings.db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS node_config (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS master_ledger (
+                record_id TEXT PRIMARY KEY,
+                device_id TEXT NOT NULL,
+                therapist_name TEXT NOT NULL,
+                seq_no INTEGER NOT NULL,
+                prev_hash TEXT NOT NULL,
+                record_hash TEXT NOT NULL,
+                catalog_version INTEGER NOT NULL,
+                record_type TEXT NOT NULL,
+                reversal_target_id TEXT,
+                service_id TEXT DEFAULT '',
+                service_name TEXT NOT NULL,
+                duration_minutes INTEGER NOT NULL,
+                custom_price_cents INTEGER NOT NULL,
+                applied_commission_bps INTEGER NOT NULL,
+                commission_due_cents INTEGER NOT NULL,
+                note TEXT DEFAULT '',
+                client_timestamp TEXT NOT NULL,
+                customer_confirmed_at TEXT,
+                relay_id INTEGER,
+                relay_received_at TEXT NOT NULL,
+                relay_sig TEXT NOT NULL,
+                audit_flags TEXT DEFAULT '[]',
+                imported_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS therapist_chain_state (
+                device_id TEXT PRIMARY KEY,
+                therapist_name TEXT NOT NULL,
+                verify_pub_key TEXT NOT NULL,
+                encrypt_pub_key TEXT NOT NULL DEFAULT '',
+                verified_seq_no INTEGER DEFAULT 0,
+                verified_record_hash TEXT DEFAULT 'GENESIS',
+                commission_override_bps INTEGER,
+                status TEXT DEFAULT 'ACTIVE',
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS boss_settlements (
+                receipt_id TEXT PRIMARY KEY,
+                device_id TEXT NOT NULL,
+                up_to_seq_no INTEGER NOT NULL,
+                period_start TEXT NOT NULL DEFAULT '',
+                period_end TEXT NOT NULL DEFAULT '',
+                amount_received_cents INTEGER NOT NULL,
+                remaining_balance_cents INTEGER NOT NULL,
+                payment_method TEXT DEFAULT 'CASH',
+                note TEXT DEFAULT '',
+                boss_signature TEXT NOT NULL,
+                published_to_relay INTEGER DEFAULT 0,
+                settled_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS catalog_items (
+                service_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                default_duration INTEGER NOT NULL,
+                suggested_price_cents INTEGER NOT NULL,
+                commission_type TEXT NOT NULL,
+                commission_value INTEGER NOT NULL,
+                is_active INTEGER DEFAULT 1,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+        if not _get_cfg(conn, "mnemonic"):
+            mnemonic_phrase = generate_boss_mnemonic()
+            _apply_boss_keys(conn, mnemonic_phrase)
+            _set_cfg(conn, "boss_device_id", settings.default_device_id)
+            _set_cfg(conn, "shop_name", settings.default_shop_name)
+            _set_cfg(conn, "relay_url", settings.default_relay_url)
+            _set_cfg(conn, "relay_verify_pub_key", "")
+            _set_cfg(conn, "clock_offset", "0")
+            _set_cfg(conn, "relay_clock_anomaly", "0")
+            _set_cfg(conn, "catalog_version", "0")
+
+        cat_count = conn.execute("SELECT COUNT(*) AS n FROM catalog_items").fetchone()["n"]
+        if cat_count == 0:
+            for sid, name, dur, price, ctype, cval in DEFAULT_STARTER_CATALOG:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO catalog_items (
+                        service_id, name, default_duration, suggested_price_cents,
+                        commission_type, commission_value, is_active
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, 1)
+                    """,
+                    (sid, name, dur, price, ctype, cval),
+                )
+
+
+def _make_client(settings: NodeBSettings) -> httpx.Client:
+    kwargs: dict[str, Any] = {"timeout": 10.0}
+    if settings.http_transport is not None:
+        kwargs["transport"] = settings.http_transport
+    return httpx.Client(**kwargs)
+
+
+def _signed_relay_request(
+    client: httpx.Client,
+    conn: sqlite3.Connection,
+    method: str,
+    path: str,
+    *,
+    query: str = "",
+    body: bytes = b"",
+) -> httpx.Response:
+    relay_url = _get_cfg(conn, "relay_url").rstrip("/")
+    device_id = _get_cfg(conn, "boss_device_id")
+    sign_sk = _get_cfg(conn, "sign_sk_hex")
+    offset = int(_get_cfg(conn, "clock_offset", "0"))
+
+    def _do(ts_offset: int) -> httpx.Response:
+        ts = str(int(time.time()) + ts_offset)
+        headers = build_signed_headers(sign_sk, device_id, method, path, body, timestamp=ts)
+        if body:
+            headers["Content-Type"] = "application/json"
+        url = f"{relay_url}{path}{query}"
+        return client.request(method, url, content=body if body else None, headers=headers)
+
+    resp = _do(offset)
+    if resp.status_code == 401 and "timestamp" in resp.text.lower():
+        health = client.get(f"{relay_url}/api/v2/health")
+        if health.status_code == 200:
+            new_offset = int(health.json()["server_unix_ts"]) - int(time.time())
+            _set_cfg(conn, "clock_offset", str(new_offset))
+            resp = _do(new_offset)
+    return resp
+
+
+def _parse_iso_unix(iso_str: str) -> int | None:
+    try:
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    except Exception:
+        return None
+
+
+def recompute_audit_for_device(
+    conn: sqlite3.Connection,
+    device_id: str,
+    *,
+    clock_skew_threshold: int = 600,
+) -> dict[str, Any]:
+    """SSD v2.1 §3.4 & §8 ordered (seq_no ASC) hash chain + reversal + clock audit."""
+    rows = conn.execute(
+        """
+        SELECT record_id, seq_no, prev_hash, record_hash, record_type,
+               reversal_target_id, custom_price_cents, client_timestamp, relay_received_at
+        FROM master_ledger
+        WHERE device_id = ?
+        ORDER BY seq_no ASC
+        """,
+        (device_id,),
+    ).fetchall()
+
+    expected_seq = 1
+    expected_prev_hash = GENESIS_HASH
+    verified_seq = 0
+    verified_hash = GENESIS_HASH
+    chain_continuous = True
+
+    price_by_id: dict[str, int] = {}
+    rev_count_by_target: dict[str, int] = defaultdict(int)
+    rev_sum_by_target: dict[str, int] = defaultdict(int)
+    day_totals: dict[str, int] = defaultdict(int)
+    day_reversals: dict[str, int] = defaultdict(int)
+
+    for r in rows:
+        price_by_id[r["record_id"]] = int(r["custom_price_cents"])
+        day_key = (r["client_timestamp"] or "")[:10]
+        day_totals[day_key] += 1
+        if r["record_type"] == "REVERSAL":
+            day_reversals[day_key] += 1
+
+    flags_by_record: dict[str, list[str]] = {}
+    for r in rows:
+        rec_id = r["record_id"]
+        seq = int(r["seq_no"])
+        flags: list[str] = []
+
+        # 1. Hash-chain & out-of-order gap check
+        if seq > expected_seq:
+            flags.append("PENDING_GAP")
+            chain_continuous = False
+        elif seq == expected_seq:
+            if r["prev_hash"] != expected_prev_hash:
+                flags.append("HASH_BROKEN")
+                chain_continuous = False
+            elif chain_continuous:
+                verified_seq = seq
+                verified_hash = r["record_hash"]
+        else:
+            # Duplicate seq_no anomaly
+            flags.append("HASH_BROKEN")
+            chain_continuous = False
+
+        expected_seq = seq + 1
+        expected_prev_hash = r["record_hash"]
+
+        # 2. Clock skew check
+        client_ts = _parse_iso_unix(r["client_timestamp"])
+        try:
+            relay_ts = int(r["relay_received_at"])
+        except (TypeError, ValueError):
+            relay_ts = None
+        if client_ts is not None and relay_ts is not None:
+            if abs(relay_ts - client_ts) > clock_skew_threshold:
+                flags.append("CLOCK_SKEW")
+
+        # 3. Reversal checks (DUPLICATE_REVERSAL, OVER_REVERSAL, HIGH_REVERSAL)
+        if r["record_type"] == "REVERSAL":
+            target_id = r["reversal_target_id"] or ""
+            rev_count_by_target[target_id] += 1
+            rev_abs = abs(int(r["custom_price_cents"]))
+            rev_sum_by_target[target_id] += rev_abs
+            if rev_count_by_target[target_id] > 1:
+                flags.append("DUPLICATE_REVERSAL")
+            orig_price = price_by_id.get(target_id)
+            if orig_price is not None and rev_sum_by_target[target_id] > abs(orig_price):
+                flags.append("OVER_REVERSAL")
+            day_key = (r["client_timestamp"] or "")[:10]
+            if day_totals[day_key] >= 3 and (day_reversals[day_key] / day_totals[day_key]) > 0.30:
+                flags.append("HIGH_REVERSAL")
+
+        flags_by_record[rec_id] = flags
+        conn.execute(
+            "UPDATE master_ledger SET audit_flags = ? WHERE record_id = ?",
+            (json.dumps(flags), rec_id),
+        )
+
+    conn.execute(
+        """
+        UPDATE therapist_chain_state
+        SET verified_seq_no = ?, verified_record_hash = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE device_id = ?
+        """,
+        (verified_seq, verified_hash, device_id),
+    )
+    return {
+        "device_id": device_id,
+        "verified_seq_no": verified_seq,
+        "verified_record_hash": verified_hash,
+        "flagged_count": sum(1 for fl in flags_by_record.values() if fl),
+    }
+
+
+def _therapist_financials(conn: sqlite3.Connection, device_id: str) -> dict[str, int]:
+    rows = conn.execute(
+        """
+        SELECT seq_no, custom_price_cents, commission_due_cents
+        FROM master_ledger
+        WHERE device_id = ?
+        ORDER BY seq_no ASC
+        """,
+        (device_id,),
+    ).fetchall()
+    settlements = conn.execute(
+        """
+        SELECT up_to_seq_no, amount_received_cents, remaining_balance_cents
+        FROM boss_settlements
+        WHERE device_id = ?
+        ORDER BY up_to_seq_no DESC, settled_at DESC
+        """,
+        (device_id,),
+    ).fetchall()
+
+    total_rev = sum(int(r["custom_price_cents"]) for r in rows)
+    total_comm = sum(int(r["commission_due_cents"]) for r in rows)
+    total_settled = sum(int(s["amount_received_cents"]) for s in settlements)
+    max_seq = max((int(r["seq_no"]) for r in rows), default=0)
+    last_settled_seq = max((int(s["up_to_seq_no"]) for s in settlements), default=0)
+    remaining = total_comm - total_settled
+    return {
+        "record_count": len(rows),
+        "max_seq_no": max_seq,
+        "last_settled_seq_no": last_settled_seq,
+        "total_revenue_cents": total_rev,
+        "total_commission_cents": total_comm,
+        "total_settled_cents": total_settled,
+        "outstanding_balance_cents": remaining,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Request Schemas
+# ---------------------------------------------------------------------------
+
+
+class BossConfigUpdate(BaseModel):
+    shop_name: str | None = None
+    relay_url: str | None = None
+    boss_device_id: str | None = None
+
+
+class RegisterTherapistRequest(BaseModel):
+    device_id: str = Field(..., min_length=1, max_length=64)
+    display_name: str = Field(..., min_length=1, max_length=120)
+    verify_pub_key: str = Field(..., min_length=64, max_length=64)
+    encrypt_pub_key: str = Field(..., min_length=64, max_length=64)
+    commission_override_bps: int | None = Field(default=None, ge=0, le=10000)
+    sync_to_relay: bool = True
+
+
+class DeviceStatusRequest(BaseModel):
+    status: str  # ACTIVE | REVOKED
+    sync_to_relay: bool = True
+
+
+class CatalogItemRequest(BaseModel):
+    service_id: str | None = None
+    name: str = Field(..., min_length=1, max_length=120)
+    default_duration: int = Field(..., ge=0, le=1440)
+    suggested_price_cents: int = Field(..., ge=0)
+    commission_type: str = Field(default="PERCENTAGE_BPS")
+    commission_value: int = Field(..., ge=0)
+    is_active: bool = True
+
+
+class IssueSettlementRequest(BaseModel):
+    device_id: str = Field(..., min_length=1, max_length=64)
+    up_to_seq_no: int | None = Field(default=None, ge=0)
+    amount_received_cents: int = Field(..., ge=0)
+    payment_method: str = Field(default="CASH", max_length=32)
+    note: str = Field(default="", max_length=500)
+    publish_to_relay: bool = True
+
+
+class ImportMnemonicRequest(BaseModel):
+    mnemonic: str = Field(..., min_length=20)
+
+
+class RestoreBackupRequest(BaseModel):
+    backup_blob: str
+
+
+def create_app(settings: NodeBSettings | None = None) -> FastAPI:
+    settings = settings or NodeBSettings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.settings = settings
+        init_db(settings)
+        yield
+
+    app = FastAPI(title="Node B - Boss Site (SSD v2.1)", version="2.1", lifespan=lifespan)
+    app.state.settings = settings
+    init_db(settings)
+
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/")
+    def index():
+        return FileResponse(str(STATIC_DIR / "index.html"))
+
+    @app.get("/api/node-b/state")
+    def get_state(request: Request) -> dict[str, Any]:
+        current: NodeBSettings = request.app.state.settings
+        with connect(current.db_path) as conn:
+            boss_device_id = _get_cfg(conn, "boss_device_id")
+            verify_pub = _get_cfg(conn, "verify_pub_hex")
+            encrypt_pub = _get_cfg(conn, "encrypt_pub_hex")
+            relay_url = _get_cfg(conn, "relay_url")
+            relay_pub = _get_cfg(conn, "relay_verify_pub_key")
+
+            pairing = {
+                "type": "P2PServiceApp-Boss-Pairing-v2.1",
+                "boss_device_id": boss_device_id,
+                "shop_name": _get_cfg(conn, "shop_name"),
+                "boss_verify_pub_key": verify_pub,
+                "boss_encrypt_pub_key": encrypt_pub,
+                "relay_url": relay_url,
+                "relay_verify_pub_key": relay_pub,
+            }
+            pairing_json = json.dumps(pairing, ensure_ascii=False, separators=(",", ":"))
+
+            ledger_rows = conn.execute(
+                "SELECT * FROM master_ledger ORDER BY imported_at DESC, seq_no DESC LIMIT 500"
+            ).fetchall()
+            ledger = []
+            audit_counts: dict[str, int] = defaultdict(int)
+            for r in ledger_rows:
+                item = dict(r)
+                flags = json.loads(item["audit_flags"] or "[]")
+                item["audit_flags"] = flags
+                for f in flags:
+                    audit_counts[f] += 1
+                ledger.append(item)
+
+            therapist_rows = conn.execute(
+                "SELECT * FROM therapist_chain_state ORDER BY status ASC, device_id ASC"
+            ).fetchall()
+            therapists = []
+            for tr in therapist_rows:
+                td = dict(tr)
+                td.update(_therapist_financials(conn, tr["device_id"]))
+                therapists.append(td)
+
+            settlements = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM boss_settlements ORDER BY settled_at DESC LIMIT 200"
+                ).fetchall()
+            ]
+            catalog = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM catalog_items ORDER BY is_active DESC, name ASC"
+                ).fetchall()
+            ]
+
+            total_orders = sum(1 for r in ledger if r["record_type"] == "SERVICE")
+            total_rev = sum(int(r["custom_price_cents"]) for r in ledger)
+            total_comm = sum(int(r["commission_due_cents"]) for r in ledger)
+            total_settled = sum(int(s["amount_received_cents"]) for s in settlements)
+
+            bootstrap_cmd = (
+                f"python node-r/node_r.py register --device-id {boss_device_id} "
+                f"--role BOSS --pubkey {verify_pub} --encrypt-pubkey {encrypt_pub}"
+            )
+
+            return {
+                "profile": {
+                    "boss_device_id": boss_device_id,
+                    "shop_name": _get_cfg(conn, "shop_name"),
+                    "verify_pub_key": verify_pub,
+                    "encrypt_pub_key": encrypt_pub,
+                    "relay_url": relay_url,
+                    "relay_verify_pub_key": relay_pub,
+                    "catalog_version": int(_get_cfg(conn, "catalog_version", "0")),
+                    "clock_offset": int(_get_cfg(conn, "clock_offset", "0")),
+                    "relay_clock_anomaly": _get_cfg(conn, "relay_clock_anomaly", "0") == "1",
+                    "bootstrap_cli": bootstrap_cmd,
+                },
+                "pairing": {
+                    "payload": pairing,
+                    "json": pairing_json,
+                    "qr_svg": make_qr_svg(pairing_json),
+                },
+                "summary": {
+                    "total_records": len(ledger),
+                    "total_service_orders": total_orders,
+                    "total_revenue_cents": total_rev,
+                    "total_commission_due_cents": total_comm,
+                    "total_settled_cents": total_settled,
+                    "outstanding_balance_cents": total_comm - total_settled,
+                    "active_therapists": sum(1 for t in therapists if t["status"] == "ACTIVE"),
+                    "audit_counts": dict(audit_counts),
+                    "total_alerts": sum(audit_counts.values()),
+                },
+                "therapists": therapists,
+                "ledger": ledger,
+                "settlements": settlements,
+                "catalog": catalog,
+            }
+
+    @app.post("/api/node-b/config")
+    def update_config(req: BossConfigUpdate, request: Request) -> dict[str, Any]:
+        current: NodeBSettings = request.app.state.settings
+        with connect(current.db_path) as conn:
+            if req.shop_name is not None:
+                _set_cfg(conn, "shop_name", req.shop_name.strip())
+            if req.relay_url is not None:
+                _set_cfg(conn, "relay_url", req.relay_url.strip().rstrip("/"))
+            if req.boss_device_id is not None:
+                _set_cfg(conn, "boss_device_id", req.boss_device_id.strip())
+        return {"status": "success"}
+
+    # ------------------------------------------------------------------
+    # Phase 0: Device Whitelist & Revocation
+    # ------------------------------------------------------------------
+
+    @app.post("/api/node-b/devices/register")
+    def register_therapist(req: RegisterTherapistRequest, request: Request) -> dict[str, Any]:
+        current: NodeBSettings = request.app.state.settings
+        try:
+            bytes.fromhex(req.verify_pub_key)
+            bytes.fromhex(req.encrypt_pub_key)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid hex public key") from exc
+
+        relay_synced = False
+        relay_error = None
+        with connect(current.db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO therapist_chain_state (
+                    device_id, therapist_name, verify_pub_key, encrypt_pub_key,
+                    commission_override_bps, status, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, 'ACTIVE', CURRENT_TIMESTAMP)
+                ON CONFLICT(device_id) DO UPDATE SET
+                    therapist_name = excluded.therapist_name,
+                    verify_pub_key = excluded.verify_pub_key,
+                    encrypt_pub_key = excluded.encrypt_pub_key,
+                    commission_override_bps = excluded.commission_override_bps,
+                    status = 'ACTIVE',
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    req.device_id.strip(),
+                    req.display_name.strip(),
+                    req.verify_pub_key.strip().lower(),
+                    req.encrypt_pub_key.strip().lower(),
+                    req.commission_override_bps,
+                ),
+            )
+            if req.sync_to_relay:
+                body = json.dumps(
+                    {
+                        "device_id": req.device_id.strip(),
+                        "role": "THERAPIST",
+                        "verify_pub_key": req.verify_pub_key.strip().lower(),
+                        "encrypt_pub_key": req.encrypt_pub_key.strip().lower(),
+                        "display_name": req.display_name.strip(),
+                        "status": "ACTIVE",
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                try:
+                    with _make_client(current) as client:
+                        resp = _signed_relay_request(
+                            client, conn, "POST", "/api/v2/admin/devices", body=body
+                        )
+                    if resp.status_code == 200:
+                        relay_synced = True
+                    else:
+                        relay_error = f"Node R returned {resp.status_code}: {resp.text}"
+                except Exception as exc:
+                    relay_error = str(exc)
+
+        return {"status": "success", "relay_synced": relay_synced, "relay_error": relay_error}
+
+    @app.post("/api/node-b/devices/{device_id}/status")
+    def set_device_status(
+        device_id: str, req: DeviceStatusRequest, request: Request
+    ) -> dict[str, Any]:
+        current: NodeBSettings = request.app.state.settings
+        st = req.status.upper()
+        if st not in {"ACTIVE", "REVOKED"}:
+            raise HTTPException(status_code=400, detail="status must be ACTIVE or REVOKED")
+
+        relay_synced = False
+        relay_error = None
+        with connect(current.db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM therapist_chain_state WHERE device_id = ?", (device_id,)
+            ).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="Therapist device not found")
+            conn.execute(
+                "UPDATE therapist_chain_state SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE device_id = ?",
+                (st, device_id),
+            )
+            if req.sync_to_relay:
+                body = json.dumps(
+                    {
+                        "device_id": device_id,
+                        "role": "THERAPIST",
+                        "verify_pub_key": row["verify_pub_key"],
+                        "encrypt_pub_key": row["encrypt_pub_key"],
+                        "display_name": row["therapist_name"],
+                        "status": st,
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                try:
+                    with _make_client(current) as client:
+                        resp = _signed_relay_request(
+                            client, conn, "POST", "/api/v2/admin/devices", body=body
+                        )
+                    if resp.status_code == 200:
+                        relay_synced = True
+                    else:
+                        relay_error = f"Node R returned {resp.status_code}: {resp.text}"
+                except Exception as exc:
+                    relay_error = str(exc)
+
+        return {
+            "status": "success",
+            "device_id": device_id,
+            "new_status": st,
+            "relay_synced": relay_synced,
+            "relay_error": relay_error,
+        }
+
+    # ------------------------------------------------------------------
+    # Phase 2: Fetch, Decrypt, Verify, Audit & Purge
+    # ------------------------------------------------------------------
+
+    @app.post("/api/node-b/sync")
+    def sync_from_relay(request: Request) -> dict[str, Any]:
+        current: NodeBSettings = request.app.state.settings
+        report: dict[str, Any] = {
+            "status": "success",
+            "fetched": 0,
+            "ingested": 0,
+            "duplicates": 0,
+            "purged": 0,
+            "rejected": 0,
+            "clock_offset": 0,
+            "relay_clock_anomaly": False,
+            "warnings": [],
+            "errors": [],
+        }
+
+        with connect(current.db_path) as conn:
+            relay_url = _get_cfg(conn, "relay_url").rstrip("/")
+            boss_enc_sk = _get_cfg(conn, "encrypt_sk_hex")
+            pinned_relay_pub = _get_cfg(conn, "relay_verify_pub_key")
+
+            with _make_client(current) as client:
+                # 1. Health & Node R clock anomaly detection (SSD v2.1 §3.3)
+                try:
+                    h_resp = client.get(f"{relay_url}/api/v2/health")
+                    h_resp.raise_for_status()
+                    h_data = h_resp.json()
+                    offset = int(h_data["server_unix_ts"]) - int(time.time())
+                    anomaly = abs(offset) > current.relay_clock_anomaly_threshold_sec
+                    _set_cfg(conn, "clock_offset", str(offset))
+                    _set_cfg(conn, "relay_clock_anomaly", "1" if anomaly else "0")
+                    report["clock_offset"] = offset
+                    report["relay_clock_anomaly"] = anomaly
+                    if anomaly:
+                        report["warnings"].append(
+                            f"Node R system clock drift is {offset}s (>±{current.relay_clock_anomaly_threshold_sec}s)"
+                        )
+                    live_relay_pub = h_data.get("relay_verify_pub_key", "")
+                    if live_relay_pub:
+                        if not pinned_relay_pub:
+                            _set_cfg(conn, "relay_verify_pub_key", live_relay_pub)
+                            pinned_relay_pub = live_relay_pub
+                        elif pinned_relay_pub != live_relay_pub:
+                            report["warnings"].append("Node R relay_verify_pub_key changed!")
+                except Exception as exc:
+                    raise HTTPException(status_code=502, detail=f"Cannot reach Node R: {exc}") from exc
+
+                # 2. Fetch paginated ciphertexts
+                all_items: list[dict[str, Any]] = []
+                after_id = 0
+                while True:
+                    f_resp = _signed_relay_request(
+                        client,
+                        conn,
+                        "GET",
+                        "/api/v2/uplink/fetch",
+                        query=f"?limit=200&after_id={after_id}",
+                    )
+                    if f_resp.status_code != 200:
+                        raise HTTPException(
+                            status_code=502,
+                            detail=f"Node R fetch failed ({f_resp.status_code}): {f_resp.text}",
+                        )
+                    batch = f_resp.json().get("items") or []
+                    if not batch:
+                        break
+                    all_items.extend(batch)
+                    after_id = int(batch[-1]["relay_id"])
+                    if len(batch) < 200:
+                        break
+
+                report["fetched"] = len(all_items)
+                persisted_relay_ids: list[int] = []
+                affected_devices: set[str] = set()
+
+                # Preload catalog & therapists
+                catalog_map = {
+                    r["service_id"]: dict(r)
+                    for r in conn.execute("SELECT * FROM catalog_items").fetchall()
+                }
+                therapist_map = {
+                    r["device_id"]: dict(r)
+                    for r in conn.execute("SELECT * FROM therapist_chain_state").fetchall()
+                }
+
+                # 3. Decrypt, verify, and persist idempotently BEFORE purging
+                for item in all_items:
+                    relay_id = int(item["relay_id"])
+                    outer_dev = item["device_id"]
+                    outer_rec_id = item["client_record_id"]
+                    relay_received_at = str(item["relay_received_at"])
+                    relay_sig = str(item.get("relay_sig", ""))
+
+                    therapist = therapist_map.get(outer_dev)
+                    if therapist is None:
+                        report["rejected"] += 1
+                        report["errors"].append(f"Unknown therapist {outer_dev} for relay_id={relay_id}")
+                        continue
+
+                    try:
+                        env_bytes = base64.b64decode(item["encrypted_envelope"], validate=True)
+                    except Exception:
+                        report["rejected"] += 1
+                        report["errors"].append(f"Corrupt base64 for relay_id={relay_id}")
+                        continue
+
+                    if pinned_relay_pub and relay_sig:
+                        if not verify_relay_receipt(
+                            pinned_relay_pub, outer_rec_id, env_bytes, relay_received_at, relay_sig
+                        ):
+                            report["warnings"].append(f"Invalid relay_sig on relay_id={relay_id}")
+
+                    try:
+                        payload, _, record_hash, _ = open_envelope(
+                            env_bytes,
+                            recipient_encrypt_sk_hex=boss_enc_sk,
+                            sender_verify_pub_hex=therapist["verify_pub_key"],
+                            expected_device_id=outer_dev,
+                            expected_item_id=outer_rec_id,
+                            inner_device_field="device_id",
+                            inner_id_field="record_id",
+                        )
+                    except CryptoError as exc:
+                        report["rejected"] += 1
+                        report["errors"].append(f"Crypto verification failed relay_id={relay_id}: {exc}")
+                        continue
+
+                    # Authoritative commission calculation (integer cents, HALF_UP)
+                    price_cents = int(payload["custom_price_cents"])
+                    svc_id = str(payload.get("service_id") or "")
+                    override_bps = therapist.get("commission_override_bps")
+                    if override_bps is not None:
+                        applied_bps = int(override_bps)
+                        comm_due = calculate_commission_cents(price_cents, "PERCENTAGE_BPS", applied_bps)
+                    elif svc_id in catalog_map:
+                        svc = catalog_map[svc_id]
+                        if svc["commission_type"] == "PERCENTAGE_BPS":
+                            applied_bps = int(svc["commission_value"])
+                        else:
+                            applied_bps = 0
+                        comm_due = calculate_commission_cents(
+                            price_cents, svc["commission_type"], int(svc["commission_value"])
+                        )
+                    else:
+                        applied_bps = 3000
+                        comm_due = int(
+                            payload.get(
+                                "estimated_commission_cents",
+                                calculate_commission_cents(price_cents, "PERCENTAGE_BPS", 3000),
+                            )
+                        )
+
+                    cur = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO master_ledger (
+                            record_id, device_id, therapist_name, seq_no, prev_hash, record_hash,
+                            catalog_version, record_type, reversal_target_id, service_id,
+                            service_name, duration_minutes, custom_price_cents,
+                            applied_commission_bps, commission_due_cents, note,
+                            client_timestamp, customer_confirmed_at,
+                            relay_id, relay_received_at, relay_sig, audit_flags
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]')
+                        """,
+                        (
+                            payload["record_id"],
+                            outer_dev,
+                            therapist["therapist_name"],
+                            int(payload["seq_no"]),
+                            str(payload["prev_hash"]),
+                            record_hash,
+                            int(payload.get("catalog_version", 0)),
+                            str(payload["record_type"]),
+                            payload.get("reversal_target_id"),
+                            svc_id,
+                            str(payload["service_name"]),
+                            int(payload["duration_minutes"]),
+                            price_cents,
+                            applied_bps,
+                            comm_due,
+                            str(payload.get("note", "")),
+                            str(payload["client_timestamp"]),
+                            payload.get("customer_confirmed_at"),
+                            relay_id,
+                            relay_received_at,
+                            relay_sig,
+                        ),
+                    )
+                    if cur.rowcount == 1:
+                        report["ingested"] += 1
+                    else:
+                        report["duplicates"] += 1
+                    persisted_relay_ids.append(relay_id)
+                    affected_devices.add(outer_dev)
+
+                # 4. Run ordered seq_no ASC audit for every updated therapist
+                for dev_id in affected_devices:
+                    recompute_audit_for_device(
+                        conn, dev_id, clock_skew_threshold=current.clock_skew_record_threshold_sec
+                    )
+
+                # Commit SQLite durability BEFORE issuing purge to Node R!
+                conn.commit()
+
+                # 5. Purge only confirmed persisted relay_ids
+                for i in range(0, len(persisted_relay_ids), 200):
+                    chunk = persisted_relay_ids[i : i + 200]
+                    purge_body = json.dumps({"relay_ids": chunk}, separators=(",", ":")).encode("utf-8")
+                    p_resp = _signed_relay_request(
+                        client, conn, "POST", "/api/v2/uplink/purge", body=purge_body
+                    )
+                    if p_resp.status_code == 200:
+                        report["purged"] += int(p_resp.json().get("purged_count", 0))
+                    else:
+                        report["errors"].append(
+                            f"Purge failed ({p_resp.status_code}): {p_resp.text}"
+                        )
+
+        if report["errors"]:
+            report["status"] = "partial"
+        return report
+
+    # ------------------------------------------------------------------
+    # Phase 3: Catalog Management & Signed Publishing
+    # ------------------------------------------------------------------
+
+    @app.post("/api/node-b/catalog/items")
+    def upsert_catalog_item(req: CatalogItemRequest, request: Request) -> dict[str, Any]:
+        current: NodeBSettings = request.app.state.settings
+        if req.commission_type not in {"PERCENTAGE_BPS", "FIXED_CENTS"}:
+            raise HTTPException(status_code=400, detail="commission_type must be PERCENTAGE_BPS or FIXED_CENTS")
+        sid = (req.service_id or f"SVC-{uuid.uuid4().hex[:8].upper()}").strip()
+        with connect(current.db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO catalog_items (
+                    service_id, name, default_duration, suggested_price_cents,
+                    commission_type, commission_value, is_active, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(service_id) DO UPDATE SET
+                    name = excluded.name,
+                    default_duration = excluded.default_duration,
+                    suggested_price_cents = excluded.suggested_price_cents,
+                    commission_type = excluded.commission_type,
+                    commission_value = excluded.commission_value,
+                    is_active = excluded.is_active,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    sid,
+                    req.name.strip(),
+                    int(req.default_duration),
+                    int(req.suggested_price_cents),
+                    req.commission_type,
+                    int(req.commission_value),
+                    1 if req.is_active else 0,
+                ),
+            )
+        return {"status": "success", "service_id": sid}
+
+    @app.delete("/api/node-b/catalog/items/{service_id}")
+    def delete_catalog_item(service_id: str, request: Request) -> dict[str, Any]:
+        current: NodeBSettings = request.app.state.settings
+        with connect(current.db_path) as conn:
+            conn.execute("DELETE FROM catalog_items WHERE service_id = ?", (service_id,))
+        return {"status": "success"}
+
+    @app.post("/api/node-b/catalog/publish")
+    def publish_catalog_to_relay(request: Request) -> dict[str, Any]:
+        current: NodeBSettings = request.app.state.settings
+        with connect(current.db_path) as conn:
+            sign_sk = _get_cfg(conn, "sign_sk_hex")
+            new_ver = int(_get_cfg(conn, "catalog_version", "0")) + 1
+            rows = conn.execute(
+                "SELECT * FROM catalog_items WHERE is_active = 1 ORDER BY name ASC"
+            ).fetchall()
+            services = [
+                {
+                    "service_id": r["service_id"],
+                    "name": r["name"],
+                    "default_duration": int(r["default_duration"]),
+                    "suggested_price_cents": int(r["suggested_price_cents"]),
+                    "commission_type": r["commission_type"],
+                    "commission_value": int(r["commission_value"]),
+                    "is_active": bool(r["is_active"]),
+                }
+                for r in rows
+            ]
+            payload_obj = {
+                "version": new_ver,
+                "published_at": datetime.now(timezone.utc).isoformat(),
+                "services": services,
+            }
+            canonical_bytes = jcs_canonicalize(payload_obj)
+            payload_json = canonical_bytes.decode("utf-8")
+            boss_sig = ed25519_sign_hex(sign_sk, canonical_bytes)
+
+            body = json.dumps(
+                {
+                    "version": new_ver,
+                    "payload_json": payload_json,
+                    "boss_signature": boss_sig,
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+
+            try:
+                with _make_client(current) as client:
+                    resp = _signed_relay_request(
+                        client, conn, "POST", "/api/v2/downlink/catalog", body=body
+                    )
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=f"Cannot reach Node R: {exc}") from exc
+
+            if resp.status_code != 200:
+                raise HTTPException(
+                    status_code=502, detail=f"Node R catalog publish failed: {resp.text}"
+                )
+
+            _set_cfg(conn, "catalog_version", str(new_ver))
+
+        return {"status": "success", "version": new_ver, "service_count": len(services)}
+
+    # ------------------------------------------------------------------
+    # Phase 3: Encrypted Personal Settlement Receipts
+    # ------------------------------------------------------------------
+
+    @app.post("/api/node-b/settlements")
+    def issue_settlement(req: IssueSettlementRequest, request: Request) -> dict[str, Any]:
+        current: NodeBSettings = request.app.state.settings
+        with connect(current.db_path) as conn:
+            therapist = conn.execute(
+                "SELECT * FROM therapist_chain_state WHERE device_id = ?", (req.device_id,)
+            ).fetchone()
+            if therapist is None:
+                raise HTTPException(status_code=404, detail="Therapist not found")
+            if not therapist["encrypt_pub_key"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Therapist missing X25519 encrypt_pub_key; cannot encrypt settlement receipt",
+                )
+
+            fin = _therapist_financials(conn, req.device_id)
+            up_to_seq = req.up_to_seq_no if req.up_to_seq_no is not None else fin["max_seq_no"]
+            if up_to_seq < fin["last_settled_seq_no"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"up_to_seq_no ({up_to_seq}) cannot be less than previous settled seq ({fin['last_settled_seq_no']})",
+                )
+
+            # Calculate commission earned up to up_to_seq
+            row_sum = conn.execute(
+                """
+                SELECT COALESCE(SUM(commission_due_cents), 0) AS earned,
+                       MIN(client_timestamp) AS p_start,
+                       MAX(client_timestamp) AS p_end
+                FROM master_ledger
+                WHERE device_id = ? AND seq_no <= ?
+                """,
+                (req.device_id, up_to_seq),
+            ).fetchone()
+            earned_up_to = int(row_sum["earned"])
+            prev_settled = fin["total_settled_cents"]
+            remaining_balance = earned_up_to - prev_settled - int(req.amount_received_cents)
+
+            receipt_id = f"SET-{req.device_id}-{up_to_seq:05d}-{uuid.uuid4().hex[:6].upper()}"
+            settled_at = datetime.now(timezone.utc).isoformat()
+            period_start = row_sum["p_start"] or settled_at
+            period_end = row_sum["p_end"] or settled_at
+
+            receipt_payload = {
+                "receipt_id": receipt_id,
+                "target_device_id": req.device_id,
+                "up_to_seq_no": int(up_to_seq),
+                "period_start": period_start,
+                "period_end": period_end,
+                "amount_settled_cents": int(req.amount_received_cents),
+                "settled_balance_cents": int(remaining_balance),
+                "payment_method": req.payment_method.strip().upper(),
+                "note": req.note.strip(),
+                "settled_at": settled_at,
+            }
+
+            sign_sk = _get_cfg(conn, "sign_sk_hex")
+            _, _, boss_sig, encrypted_bytes = seal_envelope(
+                receipt_payload,
+                sender_sign_sk_hex=sign_sk,
+                recipient_encrypt_pub_hex=therapist["encrypt_pub_key"],
+                device_id=req.device_id,
+                item_id=receipt_id,
+            )
+
+            published = 0
+            relay_error = None
+            if req.publish_to_relay:
+                body = json.dumps(
+                    {
+                        "receipt_id": receipt_id,
+                        "target_device_id": req.device_id,
+                        "encrypted_receipt": base64.b64encode(encrypted_bytes).decode("ascii"),
+                        "boss_signature": boss_sig,
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                try:
+                    with _make_client(current) as client:
+                        resp = _signed_relay_request(
+                            client, conn, "POST", "/api/v2/downlink/receipt", body=body
+                        )
+                    if resp.status_code == 200:
+                        published = 1
+                    else:
+                        relay_error = f"Node R receipt publish failed ({resp.status_code}): {resp.text}"
+                except Exception as exc:
+                    relay_error = str(exc)
+
+            conn.execute(
+                """
+                INSERT INTO boss_settlements (
+                    receipt_id, device_id, up_to_seq_no, period_start, period_end,
+                    amount_received_cents, remaining_balance_cents, payment_method,
+                    note, boss_signature, published_to_relay, settled_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    receipt_id,
+                    req.device_id,
+                    int(up_to_seq),
+                    period_start,
+                    period_end,
+                    int(req.amount_received_cents),
+                    int(remaining_balance),
+                    req.payment_method.strip().upper(),
+                    req.note.strip(),
+                    boss_sig,
+                    published,
+                    settled_at,
+                ),
+            )
+
+        return {
+            "status": "success",
+            "receipt_id": receipt_id,
+            "up_to_seq_no": int(up_to_seq),
+            "remaining_balance_cents": int(remaining_balance),
+            "published_to_relay": bool(published),
+            "relay_error": relay_error,
+        }
+
+    # ------------------------------------------------------------------
+    # Section 8: Local Analytics Reports & CSV Export
+    # ------------------------------------------------------------------
+
+    @app.get("/api/node-b/reports")
+    def get_report(
+        request: Request,
+        period: str = Query(default="daily", pattern="^(daily|weekly|monthly|all)$"),
+    ) -> dict[str, Any]:
+        current: NodeBSettings = request.app.state.settings
+        now = datetime.now(timezone.utc)
+        cutoff: datetime | None = None
+        if period == "daily":
+            cutoff = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        elif period == "weekly":
+            cutoff = now - timedelta(days=7)
+        elif period == "monthly":
+            cutoff = now - timedelta(days=30)
+
+        with connect(current.db_path) as conn:
+            rows = conn.execute("SELECT * FROM master_ledger ORDER BY client_timestamp DESC").fetchall()
+            settlements = conn.execute("SELECT * FROM boss_settlements").fetchall()
+
+        filtered = []
+        for r in rows:
+            ts = _parse_iso_unix(r["client_timestamp"])
+            if cutoff is None or (ts is not None and ts >= int(cutoff.timestamp())):
+                filtered.append(r)
+
+        by_service: dict[str, dict[str, Any]] = {}
+        by_therapist: dict[str, dict[str, Any]] = {}
+        audit_counts: dict[str, int] = defaultdict(int)
+
+        for r in filtered:
+            sname = r["service_name"]
+            if sname not in by_service:
+                by_service[sname] = {"service_name": sname, "count": 0, "revenue_cents": 0, "commission_cents": 0}
+            by_service[sname]["count"] += 1
+            by_service[sname]["revenue_cents"] += int(r["custom_price_cents"])
+            by_service[sname]["commission_cents"] += int(r["commission_due_cents"])
+
+            dev = r["device_id"]
+            if dev not in by_therapist:
+                by_therapist[dev] = {
+                    "device_id": dev,
+                    "therapist_name": r["therapist_name"],
+                    "orders": 0,
+                    "reversals": 0,
+                    "revenue_cents": 0,
+                    "commission_cents": 0,
+                }
+            if r["record_type"] == "REVERSAL":
+                by_therapist[dev]["reversals"] += 1
+            else:
+                by_therapist[dev]["orders"] += 1
+            by_therapist[dev]["revenue_cents"] += int(r["custom_price_cents"])
+            by_therapist[dev]["commission_cents"] += int(r["commission_due_cents"])
+
+            for flag in json.loads(r["audit_flags"] or "[]"):
+                audit_counts[flag] += 1
+
+        filtered_settlements = [
+            s
+            for s in settlements
+            if cutoff is None
+            or ((_parse_iso_unix(s["settled_at"]) or 0) >= int(cutoff.timestamp()))
+        ]
+
+        return {
+            "period": period,
+            "generated_at": now.isoformat(),
+            "order_count": sum(1 for r in filtered if r["record_type"] == "SERVICE"),
+            "reversal_count": sum(1 for r in filtered if r["record_type"] == "REVERSAL"),
+            "revenue_cents": sum(int(r["custom_price_cents"]) for r in filtered),
+            "commission_due_cents": sum(int(r["commission_due_cents"]) for r in filtered),
+            "settled_cents": sum(int(s["amount_received_cents"]) for s in filtered_settlements),
+            "audit_counts": dict(audit_counts),
+            "by_service": sorted(by_service.values(), key=lambda x: x["revenue_cents"], reverse=True),
+            "by_therapist": sorted(by_therapist.values(), key=lambda x: x["revenue_cents"], reverse=True),
+        }
+
+    @app.get("/api/node-b/reports/export.csv")
+    def export_csv(request: Request) -> Response:
+        current: NodeBSettings = request.app.state.settings
+        with connect(current.db_path) as conn:
+            rows = conn.execute(
+                "SELECT * FROM master_ledger ORDER BY client_timestamp DESC, seq_no DESC"
+            ).fetchall()
+
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow([
+            "record_id", "device_id", "therapist_name", "seq_no", "record_type",
+            "service_name", "duration_minutes", "price_cents", "commission_due_cents",
+            "client_timestamp", "relay_received_at", "audit_flags", "note",
+        ])
+        for r in rows:
+            writer.writerow([
+                r["record_id"], r["device_id"], r["therapist_name"], r["seq_no"],
+                r["record_type"], r["service_name"], r["duration_minutes"],
+                r["custom_price_cents"], r["commission_due_cents"],
+                r["client_timestamp"], r["relay_received_at"], r["audit_flags"], r["note"],
+            ])
+        csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+        return Response(
+            content=csv_bytes,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": "attachment; filename=master_ledger_v21.csv"},
+        )
+
+    # ------------------------------------------------------------------
+    # Phase 5: BIP-39 Recovery & Zero-Knowledge Encrypted Backup Snapshots
+    # ------------------------------------------------------------------
+
+    @app.get("/api/node-b/recovery/mnemonic")
+    def reveal_mnemonic(request: Request) -> dict[str, Any]:
+        current: NodeBSettings = request.app.state.settings
+        with connect(current.db_path) as conn:
+            return {
+                "mnemonic": _get_cfg(conn, "mnemonic"),
+                "verify_pub_key": _get_cfg(conn, "verify_pub_hex"),
+                "encrypt_pub_key": _get_cfg(conn, "encrypt_pub_hex"),
+            }
+
+    @app.post("/api/node-b/recovery/import-mnemonic")
+    def import_mnemonic(req: ImportMnemonicRequest, request: Request) -> dict[str, Any]:
+        current: NodeBSettings = request.app.state.settings
+        try:
+            keys = derive_boss_keys_from_mnemonic(req.mnemonic)
+        except CryptoError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        with connect(current.db_path) as conn:
+            _apply_boss_keys(conn, keys.mnemonic)
+        return {
+            "status": "success",
+            "verify_pub_key": keys.verify_pub_hex,
+            "encrypt_pub_key": keys.encrypt_pub_hex,
+        }
+
+    @app.post("/api/node-b/backup/export")
+    def export_encrypted_backup(request: Request) -> PlainTextResponse:
+        current: NodeBSettings = request.app.state.settings
+        with connect(current.db_path) as conn:
+            backup_key = _get_cfg(conn, "backup_key_hex")
+            snapshot = {
+                "version": "2.1",
+                "exported_at": datetime.now(timezone.utc).isoformat(),
+                "boss_device_id": _get_cfg(conn, "boss_device_id"),
+                "shop_name": _get_cfg(conn, "shop_name"),
+                "relay_url": _get_cfg(conn, "relay_url"),
+                "relay_verify_pub_key": _get_cfg(conn, "relay_verify_pub_key"),
+                "catalog_version": int(_get_cfg(conn, "catalog_version", "0")),
+                "therapist_chain_state": [
+                    dict(r) for r in conn.execute("SELECT * FROM therapist_chain_state").fetchall()
+                ],
+                "master_ledger": [
+                    dict(r) for r in conn.execute("SELECT * FROM master_ledger").fetchall()
+                ],
+                "boss_settlements": [
+                    dict(r) for r in conn.execute("SELECT * FROM boss_settlements").fetchall()
+                ],
+                "catalog_items": [
+                    dict(r) for r in conn.execute("SELECT * FROM catalog_items").fetchall()
+                ],
+            }
+        encrypted_blob = encrypt_backup_snapshot(snapshot, backup_key)
+        return PlainTextResponse(
+            content=encrypted_blob.decode("utf-8"),
+            headers={"Content-Disposition": "attachment; filename=node_b_snapshot.p2pbackup"},
+        )
+
+    @app.post("/api/node-b/backup/restore")
+    def restore_encrypted_backup(req: RestoreBackupRequest, request: Request) -> dict[str, Any]:
+        current: NodeBSettings = request.app.state.settings
+        with connect(current.db_path) as conn:
+            backup_key = _get_cfg(conn, "backup_key_hex")
+            try:
+                snapshot = decrypt_backup_snapshot(req.backup_blob.encode("utf-8"), backup_key)
+            except CryptoError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+            if snapshot.get("shop_name"):
+                _set_cfg(conn, "shop_name", str(snapshot["shop_name"]))
+            if snapshot.get("boss_device_id"):
+                _set_cfg(conn, "boss_device_id", str(snapshot["boss_device_id"]))
+            if snapshot.get("relay_url"):
+                _set_cfg(conn, "relay_url", str(snapshot["relay_url"]))
+            if snapshot.get("relay_verify_pub_key"):
+                _set_cfg(conn, "relay_verify_pub_key", str(snapshot["relay_verify_pub_key"]))
+            if snapshot.get("catalog_version") is not None:
+                _set_cfg(conn, "catalog_version", str(int(snapshot["catalog_version"])))
+
+            for t_row in snapshot.get("therapist_chain_state", []):
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO therapist_chain_state (
+                        device_id, therapist_name, verify_pub_key, encrypt_pub_key,
+                        verified_seq_no, verified_record_hash, commission_override_bps, status, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        t_row["device_id"], t_row["therapist_name"], t_row["verify_pub_key"],
+                        t_row.get("encrypt_pub_key", ""), int(t_row.get("verified_seq_no", 0)),
+                        t_row.get("verified_record_hash", GENESIS_HASH),
+                        t_row.get("commission_override_bps"), t_row.get("status", "ACTIVE"),
+                        t_row.get("updated_at", ""),
+                    ),
+                )
+
+            for r in snapshot.get("master_ledger", []):
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO master_ledger (
+                        record_id, device_id, therapist_name, seq_no, prev_hash, record_hash,
+                        catalog_version, record_type, reversal_target_id, service_id,
+                        service_name, duration_minutes, custom_price_cents,
+                        applied_commission_bps, commission_due_cents, note,
+                        client_timestamp, customer_confirmed_at, relay_id,
+                        relay_received_at, relay_sig, audit_flags, imported_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        r["record_id"], r["device_id"], r["therapist_name"], int(r["seq_no"]),
+                        r["prev_hash"], r["record_hash"], int(r["catalog_version"]),
+                        r["record_type"], r.get("reversal_target_id"), r.get("service_id", ""),
+                        r["service_name"], int(r["duration_minutes"]), int(r["custom_price_cents"]),
+                        int(r["applied_commission_bps"]), int(r["commission_due_cents"]),
+                        r.get("note", ""), r["client_timestamp"], r.get("customer_confirmed_at"),
+                        r.get("relay_id"), r["relay_received_at"], r["relay_sig"],
+                        r.get("audit_flags", "[]"), r.get("imported_at", ""),
+                    ),
+                )
+
+            for s in snapshot.get("boss_settlements", []):
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO boss_settlements (
+                        receipt_id, device_id, up_to_seq_no, period_start, period_end,
+                        amount_received_cents, remaining_balance_cents, payment_method,
+                        note, boss_signature, published_to_relay, settled_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        s["receipt_id"], s["device_id"], int(s["up_to_seq_no"]),
+                        s.get("period_start", ""), s.get("period_end", ""),
+                        int(s["amount_received_cents"]), int(s["remaining_balance_cents"]),
+                        s.get("payment_method", "CASH"), s.get("note", ""),
+                        s["boss_signature"], int(s.get("published_to_relay", 1)),
+                        s["settled_at"],
+                    ),
+                )
+
+            for c in snapshot.get("catalog_items", []):
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO catalog_items (
+                        service_id, name, default_duration, suggested_price_cents,
+                        commission_type, commission_value, is_active, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        c["service_id"], c["name"], int(c["default_duration"]),
+                        int(c["suggested_price_cents"]), c["commission_type"],
+                        int(c["commission_value"]), int(c.get("is_active", 1)),
+                        c.get("updated_at", ""),
+                    ),
+                )
+
+        return {
+            "status": "success",
+            "restored_ledger": len(snapshot.get("master_ledger", [])),
+            "restored_therapists": len(snapshot.get("therapist_chain_state", [])),
+            "restored_settlements": len(snapshot.get("boss_settlements", [])),
+        }
+
+    return app
+
+
+app = create_app()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Node B Boss Site")
+    parser.add_argument("--host", default=None)
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--db", default=None)
+    parser.add_argument("--device-id", default=None)
+    parser.add_argument("--shop-name", default=None)
+    parser.add_argument("--relay-url", default=None)
+    args = parser.parse_args(argv)
+
+    settings = NodeBSettings()
+    if args.host:
+        settings.host = args.host
+    if args.port:
+        settings.port = args.port
+    if args.db:
+        settings.db_path = args.db
+    if args.device_id:
+        settings.default_device_id = args.device_id
+    if args.shop_name:
+        settings.default_shop_name = args.shop_name
+    if args.relay_url:
+        settings.default_relay_url = args.relay_url
+
+    import uvicorn
+
+    uvicorn.run(create_app(settings), host=settings.host, port=settings.port, log_level="info")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Node R — Blind Relay Service（強化版）。
+"""Node R — Blind Relay Service（SSD v2.1 完整閉環強化版）。
 
 店內中繼只保存密文信封，從不解密內容。裝置以 Ed25519 簽章認證。
 
@@ -21,25 +21,20 @@ Canonical signing format
 Ed25519 簽章以十六進位放在 X-Signature（大小寫皆可）。必要標頭：
 X-Device-Id、X-Timestamp、X-Nonce、X-Signature。
 
-Clock skew
-----------
-GET /api/v2/health 無需認證，回傳 server_unix_ts。客戶端應計算
-offset = server_unix_ts - local_unix_ts，並用 local_unix_ts + offset 簽署。
-
-Ack flow
---------
-BOSS 必須先把已提取的信封寫入自己的本地總帳，才可呼叫
-POST /api/v2/uplink/ack，本文為 {"relay_ids": [...]}。請求由老闆簽章
-（body 雜湊包含在 canonical string 內），因此已簽署的本文即為收據。
-Node R 先寫入 ack_log，再刪除佇列中確實存在的列，並回傳已清除的 id。
-技師端不可把紀錄標成已送達，直至 GET /api/v2/uplink/status 回傳
-state=acked。
-
-Roles
------
-THERAPIST：POST /api/v2/uplink/records、GET /api/v2/uplink/status
-BOSS：GET /api/v2/uplink/fetch、POST /api/v2/uplink/ack
-（DELETE /api/v2/uplink/purge 是 ack 的別名，同樣需要已簽署的 JSON 本文。）
+Roles (SSD v2.1)
+----------------
+THERAPIST：
+  - POST /api/v2/uplink/records
+  - GET  /api/v2/uplink/status
+  - GET  /api/v2/downlink/sync
+  - POST /api/v2/downlink/ack
+BOSS：
+  - GET  /api/v2/uplink/fetch (?limit=&after_id=)
+  - POST /api/v2/uplink/ack | POST /api/v2/uplink/purge | DELETE /api/v2/uplink/purge
+  - POST /api/v2/downlink/catalog
+  - POST /api/v2/downlink/receipt
+  - POST /api/v2/admin/devices
+  - GET  /api/v2/admin/devices
 """
 
 from __future__ import annotations
@@ -57,10 +52,11 @@ import sys
 import time
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Generator, Iterable
+from typing import Any, Generator
 
 import nacl.encoding
 import nacl.exceptions
+import nacl.public
 import nacl.signing
 from fastapi import (
     Depends,
@@ -90,6 +86,7 @@ MAX_DEVICE_ID_LEN = 128
 MAX_CLIENT_RECORD_ID_LEN = 128
 ED25519_SIG_HEX_LEN = 128
 ED25519_PUB_HEX_LEN = 64
+X25519_PUB_HEX_LEN = 64
 ROLES = frozenset({"THERAPIST", "BOSS"})
 ACTIVE = "ACTIVE"
 REVOKED = "REVOKED"
@@ -157,6 +154,7 @@ class Settings:
 class AuthContext:
     device_id: str
     role: str
+    verify_pub_key: str = ""
 
 
 def canonical_message(
@@ -184,6 +182,17 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def sign_relay_receipt(
+    relay_signing_key: nacl.signing.SigningKey,
+    client_record_id: str,
+    envelope: bytes,
+    relay_received_at: str,
+) -> str:
+    """SSD v2.1 §3.4: Node R 收件時間戳與密文雜湊簽章。"""
+    msg = f"{client_record_id}|{sha256_hex(envelope)}|{relay_received_at}".encode("utf-8")
+    return relay_signing_key.sign(msg).signature.hex()
+
+
 @contextmanager
 def connect(db_path: str) -> Generator[sqlite3.Connection, None, None]:
     parent = os.path.dirname(os.path.abspath(db_path))
@@ -204,19 +213,65 @@ def connect(db_path: str) -> Generator[sqlite3.Connection, None, None]:
         conn.close()
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+    cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
+def _ensure_relay_identity(conn: sqlite3.Connection) -> tuple[nacl.signing.SigningKey, str]:
+    row = conn.execute(
+        "SELECT sign_sk_hex, verify_pub_hex FROM relay_identity WHERE id = 1"
+    ).fetchone()
+    if row is not None:
+        sk = nacl.signing.SigningKey(bytes.fromhex(row["sign_sk_hex"]))
+        return sk, row["verify_pub_hex"]
+    sk = nacl.signing.SigningKey.generate()
+    sk_hex = sk.encode().hex()
+    pub_hex = sk.verify_key.encode().hex()
+    conn.execute(
+        "INSERT INTO relay_identity (id, sign_sk_hex, verify_pub_hex) VALUES (1, ?, ?)",
+        (sk_hex, pub_hex),
+    )
+    return sk, pub_hex
+
+
+def get_relay_identity(settings: Settings) -> tuple[nacl.signing.SigningKey, str]:
+    init_db(settings)
+    with connect(settings.db_path) as conn:
+        return _ensure_relay_identity(conn)
+
+
 def init_db(settings: Settings) -> None:
     with connect(settings.db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS relay_identity (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                sign_sk_hex TEXT NOT NULL,
+                verify_pub_hex TEXT NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        _ensure_relay_identity(conn)
+
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS device_registry (
                 device_id TEXT PRIMARY KEY,
                 role TEXT NOT NULL,
                 verify_pub_key TEXT NOT NULL,
+                encrypt_pub_key TEXT NOT NULL DEFAULT '',
+                display_name TEXT NOT NULL DEFAULT '',
                 status TEXT DEFAULT 'ACTIVE',
                 updated_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
             """
         )
+        _ensure_column(conn, "device_registry", "encrypt_pub_key", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "device_registry", "display_name", "TEXT NOT NULL DEFAULT ''")
+
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS uplink_queue (
@@ -225,10 +280,13 @@ def init_db(settings: Settings) -> None:
                 device_id TEXT NOT NULL,
                 encrypted_envelope BLOB NOT NULL,
                 relay_received_at TEXT NOT NULL,
+                relay_sig TEXT NOT NULL DEFAULT '',
                 UNIQUE (device_id, client_record_id)
             )
             """
         )
+        _ensure_column(conn, "uplink_queue", "relay_sig", "TEXT NOT NULL DEFAULT ''")
+
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS used_nonces (
@@ -262,16 +320,30 @@ def init_db(settings: Settings) -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS downlink_catalog (
+                version INTEGER PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                boss_signature TEXT NOT NULL,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS downlink_receipts (
+                receipt_id TEXT PRIMARY KEY,
+                target_device_id TEXT NOT NULL,
+                encrypted_receipt BLOB NOT NULL,
+                boss_signature TEXT NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
 
 
-def register_device(
-    settings: Settings, device_id: str, role: str, pubkey_hex: str
-) -> None:
-    if not device_id or len(device_id) > MAX_DEVICE_ID_LEN:
-        raise ValueError("invalid device_id")
-    role = role.upper()
-    if role not in ROLES:
-        raise ValueError("role must be THERAPIST or BOSS")
+def _validate_ed25519_pub_hex(pubkey_hex: str) -> str:
     key_hex = pubkey_hex.strip().lower()
     if len(key_hex) != ED25519_PUB_HEX_LEN:
         raise ValueError("verify_pub_key must be 32-byte Ed25519 public key hex")
@@ -279,22 +351,61 @@ def register_device(
         nacl.signing.VerifyKey(key_hex, encoder=nacl.encoding.HexEncoder)
     except Exception as exc:  # noqa: BLE001
         raise ValueError("invalid Ed25519 public key") from exc
+    return key_hex
+
+
+def _validate_x25519_pub_hex(pubkey_hex: str) -> str:
+    key_hex = pubkey_hex.strip().lower()
+    if not key_hex:
+        return ""
+    if len(key_hex) != X25519_PUB_HEX_LEN:
+        raise ValueError("encrypt_pub_key must be 32-byte X25519 public key hex")
+    try:
+        nacl.public.PublicKey(bytes.fromhex(key_hex))
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError("invalid X25519 public key") from exc
+    return key_hex
+
+
+def register_device(
+    settings: Settings,
+    device_id: str,
+    role: str,
+    pubkey_hex: str,
+    encrypt_pubkey_hex: str = "",
+    display_name: str = "",
+    status_value: str = ACTIVE,
+) -> None:
+    if not device_id or len(device_id) > MAX_DEVICE_ID_LEN:
+        raise ValueError("invalid device_id")
+    role = role.upper()
+    if role not in ROLES:
+        raise ValueError("role must be THERAPIST or BOSS")
+    status_norm = status_value.upper()
+    if status_norm not in {ACTIVE, REVOKED}:
+        raise ValueError("status must be ACTIVE or REVOKED")
+    key_hex = _validate_ed25519_pub_hex(pubkey_hex)
+    enc_hex = _validate_x25519_pub_hex(encrypt_pubkey_hex)
 
     init_db(settings)
     with connect(settings.db_path) as conn:
         conn.execute(
             """
-            INSERT INTO device_registry (device_id, role, verify_pub_key, status, updated_at)
-            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+            INSERT INTO device_registry (
+                device_id, role, verify_pub_key, encrypt_pub_key, display_name, status, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
             ON CONFLICT(device_id) DO UPDATE SET
                 role = excluded.role,
                 verify_pub_key = excluded.verify_pub_key,
-                status = 'ACTIVE',
+                encrypt_pub_key = CASE WHEN excluded.encrypt_pub_key != '' THEN excluded.encrypt_pub_key ELSE device_registry.encrypt_pub_key END,
+                display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE device_registry.display_name END,
+                status = excluded.status,
                 updated_at = CURRENT_TIMESTAMP
             """,
-            (device_id, role, key_hex, ACTIVE),
+            (device_id, role, key_hex, enc_hex, display_name.strip(), status_norm),
         )
-    log.info("registered device_id=%s role=%s", device_id, role)
+    log.info("registered device_id=%s role=%s status=%s", device_id, role, status_norm)
 
 
 def revoke_device(settings: Settings, device_id: str) -> bool:
@@ -350,7 +461,7 @@ def _disk_free(db_path: str) -> int:
 
 
 def _purge_old_nonces(conn: sqlite3.Connection, now: int, clock_skew: int) -> None:
-    cutoff = now - clock_skew
+    cutoff = now - max(clock_skew * 2, 600)
     conn.execute("DELETE FROM used_nonces WHERE ts < ?", (cutoff,))
 
 
@@ -361,6 +472,32 @@ class UplinkRecord(BaseModel):
 
 class AckRequest(BaseModel):
     relay_ids: list[int] = Field(default_factory=list, max_length=200)
+
+
+class CatalogPublishRequest(BaseModel):
+    version: int | None = Field(default=None, ge=1)
+    payload_json: str = Field(..., min_length=2)
+    boss_signature: str = Field(..., min_length=128, max_length=128)
+
+
+class ReceiptPublishRequest(BaseModel):
+    receipt_id: str = Field(..., min_length=1, max_length=128)
+    target_device_id: str = Field(..., min_length=1, max_length=MAX_DEVICE_ID_LEN)
+    encrypted_receipt: str
+    boss_signature: str = Field(..., min_length=128, max_length=128)
+
+
+class DownlinkAckRequest(BaseModel):
+    receipt_ids: list[str] = Field(default_factory=list, max_length=200)
+
+
+class AdminDeviceRequest(BaseModel):
+    device_id: str = Field(..., min_length=1, max_length=MAX_DEVICE_ID_LEN)
+    role: str = Field(default="THERAPIST")
+    verify_pub_key: str | None = Field(default=None)
+    encrypt_pub_key: str = Field(default="")
+    display_name: str = Field(default="")
+    status: str = Field(default=ACTIVE)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -430,7 +567,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         now = int(time.time())
         if abs(now - ts) > current.clock_skew:
-            raise HTTPException(status_code=401, detail="timestamp out of sync")
+            raise HTTPException(status_code=401, detail="TIMESTAMP_SKEW: timestamp out of sync")
 
         with connect(current.db_path) as conn:
             _purge_old_nonces(conn, now, current.clock_skew)
@@ -469,7 +606,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except sqlite3.IntegrityError as exc:
             raise HTTPException(status_code=401, detail="nonce replayed") from exc
 
-        return AuthContext(device_id=x_device_id, role=row["role"])
+        return AuthContext(
+            device_id=x_device_id,
+            role=row["role"],
+            verify_pub_key=row["verify_pub_key"],
+        )
 
     def require_role(*roles: str):
         async def _inner(auth: AuthContext = Depends(authenticate)) -> AuthContext:
@@ -480,8 +621,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return _inner
 
     @app.get("/api/v2/health")
-    def health_check() -> dict[str, Any]:
-        return {"status": "ok", "server_unix_ts": int(time.time())}
+    def health_check(request: Request) -> dict[str, Any]:
+        current: Settings = request.app.state.settings
+        with connect(current.db_path) as conn:
+            _, relay_pub_hex = _ensure_relay_identity(conn)
+        return {
+            "status": "ok",
+            "server_unix_ts": int(time.time()),
+            "relay_verify_pub_key": relay_pub_hex,
+        }
 
     @app.post("/api/v2/uplink/records")
     def uplink_records(
@@ -508,10 +656,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         received_at = str(int(time.time()))
         with connect(current.db_path) as conn:
+            relay_sk, _ = _ensure_relay_identity(conn)
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 """
-                SELECT relay_id, encrypted_envelope
+                SELECT relay_id, encrypted_envelope, relay_received_at, relay_sig
                 FROM uplink_queue
                 WHERE device_id = ? AND client_record_id = ?
                 """,
@@ -519,7 +668,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ).fetchone()
             if existing is not None:
                 if bytes(existing["encrypted_envelope"]) == envelope:
-                    return {"status": "success", "relay_id": existing["relay_id"]}
+                    return {
+                        "status": "success",
+                        "relay_id": existing["relay_id"],
+                        "relay_received_at": existing["relay_received_at"],
+                        "relay_sig": existing["relay_sig"],
+                    }
                 raise HTTPException(status_code=409, detail="record conflict")
 
             pending = conn.execute(
@@ -532,23 +686,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     detail="pending cap exceeded",
                 )
 
+            relay_sig = sign_relay_receipt(
+                relay_sk, record.client_record_id, envelope, received_at
+            )
             cur = conn.execute(
                 """
                 INSERT INTO uplink_queue (
-                    client_record_id, device_id, encrypted_envelope, relay_received_at
+                    client_record_id, device_id, encrypted_envelope, relay_received_at, relay_sig
                 )
-                VALUES (?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (record.client_record_id, auth.device_id, envelope, received_at),
+                (record.client_record_id, auth.device_id, envelope, received_at, relay_sig),
             )
             relay_id = cur.lastrowid
 
-        return {"status": "success", "relay_id": relay_id}
+        return {
+            "status": "success",
+            "relay_id": relay_id,
+            "relay_received_at": received_at,
+            "relay_sig": relay_sig,
+        }
 
     @app.get("/api/v2/uplink/fetch")
     def fetch_uplink(
         request: Request,
         limit: int = Query(default=200, ge=1),
+        after_id: int = Query(default=0, ge=0),
         auth: AuthContext = Depends(require_role("BOSS")),
     ) -> dict[str, Any]:
         current: Settings = request.app.state.settings
@@ -557,12 +720,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             rows = conn.execute(
                 """
                 SELECT relay_id, client_record_id, device_id,
-                       encrypted_envelope, relay_received_at
+                       encrypted_envelope, relay_received_at, relay_sig
                 FROM uplink_queue
+                WHERE relay_id > ?
                 ORDER BY relay_id ASC
                 LIMIT ?
                 """,
-                (fetch_limit,),
+                (after_id, fetch_limit),
             ).fetchall()
 
         items = []
@@ -576,6 +740,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         bytes(row["encrypted_envelope"])
                     ).decode("ascii"),
                     "relay_received_at": row["relay_received_at"],
+                    "relay_sig": row["relay_sig"],
                 }
             )
         return {"status": "success", "items": items}
@@ -585,7 +750,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         current: Settings = request.app.state.settings
         now = int(time.time())
-        # 原始本文已由 async 包裝函式放入 request.state，供收據雜湊使用。
         raw_body: bytes = request.state.raw_body
         body_hash = sha256_hex(raw_body)
         signature = request.headers.get("x-signature", "")
@@ -662,7 +826,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_api_route(
         "/api/v2/uplink/purge",
         _prepare_ack,
-        methods=["DELETE"],
+        methods=["POST", "DELETE"],
         name="purge_uplink",
     )
 
@@ -698,6 +862,258 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "state": state,
         }
 
+    # ------------------------------------------------------------------
+    # SSD v2.1 Downlink APIs (Catalog & Personal Encrypted Receipts)
+    # ------------------------------------------------------------------
+
+    @app.post("/api/v2/downlink/catalog")
+    def publish_catalog(
+        req: CatalogPublishRequest,
+        request: Request,
+        auth: AuthContext = Depends(require_role("BOSS")),
+    ) -> dict[str, Any]:
+        current: Settings = request.app.state.settings
+        try:
+            verify_key = nacl.signing.VerifyKey(
+                auth.verify_pub_key, encoder=nacl.encoding.HexEncoder
+            )
+            verify_key.verify(
+                req.payload_json.encode("utf-8"), bytes.fromhex(req.boss_signature)
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="invalid catalog boss_signature") from exc
+
+        with connect(current.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT MAX(version) AS max_v FROM downlink_catalog").fetchone()
+            current_v = int(row["max_v"] or 0)
+            version = req.version if req.version is not None else current_v + 1
+            if version <= current_v:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"catalog version {version} must be greater than current {current_v}",
+                )
+            conn.execute(
+                """
+                INSERT INTO downlink_catalog (version, payload_json, boss_signature, updated_at)
+                VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                """,
+                (version, req.payload_json, req.boss_signature.lower()),
+            )
+        return {"status": "success", "version": version}
+
+    @app.post("/api/v2/downlink/receipt")
+    def publish_receipt(
+        req: ReceiptPublishRequest,
+        request: Request,
+        auth: AuthContext = Depends(require_role("BOSS")),
+    ) -> dict[str, Any]:
+        current: Settings = request.app.state.settings
+        try:
+            encrypted_bytes = base64.b64decode(req.encrypted_receipt, validate=True)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail="invalid base64 encrypted_receipt") from exc
+        if len(encrypted_bytes) > current.max_envelope:
+            raise HTTPException(status_code=413, detail="receipt envelope too large")
+
+        with connect(current.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            target = conn.execute(
+                "SELECT device_id, role FROM device_registry WHERE device_id = ?",
+                (req.target_device_id,),
+            ).fetchone()
+            if target is None or target["role"] != "THERAPIST":
+                raise HTTPException(status_code=404, detail="target therapist device not found")
+
+            existing = conn.execute(
+                "SELECT encrypted_receipt FROM downlink_receipts WHERE receipt_id = ?",
+                (req.receipt_id,),
+            ).fetchone()
+            if existing is not None:
+                if bytes(existing["encrypted_receipt"]) == encrypted_bytes:
+                    return {"status": "success", "receipt_id": req.receipt_id}
+                raise HTTPException(status_code=409, detail="receipt_id conflict")
+
+            conn.execute(
+                """
+                INSERT INTO downlink_receipts (
+                    receipt_id, target_device_id, encrypted_receipt, boss_signature
+                )
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    req.receipt_id,
+                    req.target_device_id,
+                    encrypted_bytes,
+                    req.boss_signature.lower(),
+                ),
+            )
+        return {"status": "success", "receipt_id": req.receipt_id}
+
+    @app.get("/api/v2/downlink/sync")
+    def sync_downlink(
+        request: Request,
+        catalog_ver: int = Query(default=0, ge=0),
+        auth: AuthContext = Depends(require_role("THERAPIST")),
+    ) -> dict[str, Any]:
+        current: Settings = request.app.state.settings
+        with connect(current.db_path) as conn:
+            cat_row = conn.execute(
+                """
+                SELECT version, payload_json, boss_signature, updated_at
+                FROM downlink_catalog
+                WHERE version > ?
+                ORDER BY version DESC
+                LIMIT 1
+                """,
+                (catalog_ver,),
+            ).fetchone()
+
+            receipt_rows = conn.execute(
+                """
+                SELECT receipt_id, target_device_id, encrypted_receipt, boss_signature, created_at
+                FROM downlink_receipts
+                WHERE target_device_id = ?
+                ORDER BY created_at ASC
+                """,
+                (auth.device_id,),
+            ).fetchall()
+
+        catalog_update = None
+        if cat_row is not None:
+            catalog_update = {
+                "version": cat_row["version"],
+                "payload_json": cat_row["payload_json"],
+                "boss_signature": cat_row["boss_signature"],
+                "updated_at": cat_row["updated_at"],
+            }
+
+        my_receipts = [
+            {
+                "receipt_id": r["receipt_id"],
+                "target_device_id": r["target_device_id"],
+                "encrypted_receipt": base64.b64encode(bytes(r["encrypted_receipt"])).decode(
+                    "ascii"
+                ),
+                "boss_signature": r["boss_signature"],
+                "created_at": r["created_at"],
+            }
+            for r in receipt_rows
+        ]
+        return {
+            "status": "success",
+            "catalog_update": catalog_update,
+            "my_receipts": my_receipts,
+        }
+
+    @app.post("/api/v2/downlink/ack")
+    def ack_downlink(
+        req: DownlinkAckRequest,
+        request: Request,
+        auth: AuthContext = Depends(require_role("THERAPIST")),
+    ) -> dict[str, Any]:
+        current: Settings = request.app.state.settings
+        receipt_ids = list(dict.fromkeys(req.receipt_ids))
+        acked: list[str] = []
+        if receipt_ids:
+            with connect(current.db_path) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                ph = ",".join("?" for _ in receipt_ids)
+                rows = conn.execute(
+                    f"""
+                    SELECT receipt_id FROM downlink_receipts
+                    WHERE target_device_id = ? AND receipt_id IN ({ph})
+                    """,
+                    [auth.device_id, *receipt_ids],
+                ).fetchall()
+                acked = [r["receipt_id"] for r in rows]
+                if acked:
+                    del_ph = ",".join("?" for _ in acked)
+                    conn.execute(
+                        f"""
+                        DELETE FROM downlink_receipts
+                        WHERE target_device_id = ? AND receipt_id IN ({del_ph})
+                        """,
+                        [auth.device_id, *acked],
+                    )
+        return {"status": "success", "acked_ids": acked, "acked_count": len(acked)}
+
+    # ------------------------------------------------------------------
+    # SSD v2.1 Admin Device Management API (BOSS only)
+    # ------------------------------------------------------------------
+
+    @app.get("/api/v2/admin/devices")
+    def list_devices(
+        request: Request,
+        auth: AuthContext = Depends(require_role("BOSS")),
+    ) -> dict[str, Any]:
+        current: Settings = request.app.state.settings
+        with connect(current.db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT device_id, role, verify_pub_key, encrypt_pub_key,
+                       display_name, status, updated_at
+                FROM device_registry
+                ORDER BY role ASC, device_id ASC
+                """
+            ).fetchall()
+        return {
+            "status": "success",
+            "devices": [dict(r) for r in rows],
+        }
+
+    @app.post("/api/v2/admin/devices")
+    def admin_upsert_device(
+        req: AdminDeviceRequest,
+        request: Request,
+        auth: AuthContext = Depends(require_role("BOSS")),
+    ) -> dict[str, Any]:
+        current: Settings = request.app.state.settings
+        status_norm = req.status.upper()
+        if status_norm not in {ACTIVE, REVOKED}:
+            raise HTTPException(status_code=400, detail="status must be ACTIVE or REVOKED")
+        if req.device_id == auth.device_id and status_norm == REVOKED:
+            raise HTTPException(status_code=400, detail="cannot revoke active boss device")
+
+        with connect(current.db_path) as conn:
+            existing = conn.execute(
+                "SELECT verify_pub_key, encrypt_pub_key, role, display_name FROM device_registry WHERE device_id = ?",
+                (req.device_id,),
+            ).fetchone()
+
+        verify_pub = req.verify_pub_key or (existing["verify_pub_key"] if existing else None)
+        if not verify_pub:
+            raise HTTPException(status_code=400, detail="verify_pub_key is required for new device")
+
+        role = req.role.upper() if req.role else (existing["role"] if existing else "THERAPIST")
+        encrypt_pub = req.encrypt_pub_key or (existing["encrypt_pub_key"] if existing else "")
+        display_name = req.display_name or (existing["display_name"] if existing else "")
+
+        try:
+            register_device(
+                current,
+                req.device_id,
+                role,
+                verify_pub,
+                encrypt_pubkey_hex=encrypt_pub,
+                display_name=display_name,
+                status_value=status_norm,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return {
+            "status": "success",
+            "device": {
+                "device_id": req.device_id,
+                "role": role,
+                "verify_pub_key": verify_pub.lower(),
+                "encrypt_pub_key": encrypt_pub.lower(),
+                "display_name": display_name,
+                "status": status_norm,
+            },
+        }
+
     return app
 
 
@@ -722,7 +1138,14 @@ def _settings_from_cli(args: argparse.Namespace) -> Settings:
 def _cmd_register(args: argparse.Namespace) -> int:
     settings = _settings_from_cli(args)
     try:
-        register_device(settings, args.device_id, args.role, args.pubkey)
+        register_device(
+            settings,
+            args.device_id,
+            args.role,
+            args.pubkey,
+            encrypt_pubkey_hex=getattr(args, "encrypt_pubkey", "") or "",
+            display_name=getattr(args, "display_name", "") or "",
+        )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -742,6 +1165,8 @@ def _cmd_revoke(args: argparse.Namespace) -> int:
 def _cmd_serve(args: argparse.Namespace) -> int:
     settings = _settings_from_cli(args)
     init_db(settings)
+    _, relay_pub = get_relay_identity(settings)
+    log.info("Node R relay_verify_pub_key=%s", relay_pub)
     serve_app = create_app(settings)
     import uvicorn
 
@@ -761,13 +1186,15 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Node R blind relay")
+    parser = argparse.ArgumentParser(description="Node R blind relay (SSD v2.1)")
     sub = parser.add_subparsers(dest="command", required=True)
 
     reg = sub.add_parser("register", help="Register or update a device public key")
     reg.add_argument("--device-id", required=True)
     reg.add_argument("--role", required=True, choices=["THERAPIST", "BOSS", "therapist", "boss"])
     reg.add_argument("--pubkey", required=True, help="Ed25519 public key hex")
+    reg.add_argument("--encrypt-pubkey", default="", help="Optional X25519 public key hex")
+    reg.add_argument("--display-name", default="", help="Optional display name")
     reg.add_argument("--db", default=None, help="SQLite path (default NODE_R_DB or node_r.db)")
     reg.set_defaults(func=_cmd_register)
 

@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Node B · 老闆總控台 | Boss Authority Site</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-badge">B</div>
+        <div>
+          <h1 data-i18n="appTitle">老闆總控台 · Node B</h1>
+          <div class="subtitle" id="headerIdentity">Loading...</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="langToggle" class="btn btn-ghost btn-sm" type="button">EN</button>
+        <button id="syncBtn" class="btn btn-accent btn-sm" type="button" data-i18n="btnFetchSync">拉取密文並稽核</button>
+      </div>
+    </header>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <div id="clockAnomalyBanner" class="alert alert-danger hidden">
+      <div>
+        <strong data-i18n="clockAlertTitle">紅燈警告：Node R 系統時鐘異常</strong>
+        <p id="clockAlertDesc"></p>
+      </div>
+    </div>
+
+    <nav class="tabbar" role="tablist">
+      <button class="tab active" data-tab="dashboard" onclick="switchTab('dashboard')" data-i18n="tabDashboard">總覽與稽核</button>
+      <button class="tab" data-tab="settlements" onclick="switchTab('settlements')" data-i18n="tabSettlements">技師與結算</button>
+      <button class="tab" data-tab="catalog" onclick="switchTab('catalog')" data-i18n="tabCatalog">服務目錄</button>
+      <button class="tab" data-tab="devices" onclick="switchTab('devices')" data-i18n="tabDevices">裝置與配對</button>
+      <button class="tab" data-tab="recovery" onclick="switchTab('recovery')" data-i18n="tabRecovery">報表與復原</button>
+    </nav>
+
+    <main class="content">
+      <!-- TAB 1: DASHBOARD & AUDIT -->
+      <section id="tab-dashboard" class="tab-panel active">
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <span class="kpi-label" data-i18n="kpiRevenue">總實收金額</span>
+            <strong id="kpiRevenue">$0.00</strong>
+            <small id="kpiOrders">0 orders</small>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label" data-i18n="kpiCommission">應收回佣總額</span>
+            <strong id="kpiCommission">$0.00</strong>
+            <small id="kpiActiveTherapists">0 therapists</small>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label" data-i18n="kpiOutstanding">尚未結清餘額</span>
+            <strong id="kpiOutstanding">$0.00</strong>
+            <small id="kpiSettled">$0.00 settled</small>
+          </div>
+          <div class="kpi-card kpi-alert" id="kpiAlertCard">
+            <span class="kpi-label" data-i18n="kpiAlerts">防弊稽核告警</span>
+            <strong id="kpiAlerts">0</strong>
+            <small id="kpiClockOffset">Clock: 0s</small>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 data-i18n="auditBoardTitle">防弊稽核看板 (SSD v2.1 §8)</h2>
+            <span class="badge badge-slate" data-i18n="orderedScan">依 (device_id, seq_no ASC) 排序驗鏈</span>
+          </div>
+          <div id="auditChips" class="audit-chips"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 data-i18n="ledgerTitle">全店權威總帳 (Master Ledger)</h2>
+            <div class="filter-bar">
+              <select id="filterTherapist" class="select-sm"></select>
+              <label class="inline-check">
+                <input type="checkbox" id="filterFlaggedOnly" />
+                <span data-i18n="onlyFlagged">只看異常</span>
+              </label>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Seq</th>
+                  <th data-i18n="colTherapist">技師</th>
+                  <th data-i18n="colService">服務項目</th>
+                  <th data-i18n="colPrice">實收</th>
+                  <th data-i18n="colCommission">應收回佣</th>
+                  <th data-i18n="colTime">時間</th>
+                  <th data-i18n="colAudit">稽核狀態</th>
+                </tr>
+              </thead>
+              <tbody id="ledgerBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: THERAPISTS & SETTLEMENTS -->
+      <section id="tab-settlements" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h2 data-i18n="therapistBalancesTitle">各技師欠款清算與雜湊鏈狀態</h2>
+          </div>
+          <div id="therapistCards" class="therapist-grid"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 data-i18n="settlementHistoryTitle">已簽發之加密結算收據紀錄</h2>
+            <span class="badge badge-green" data-i18n="boundSeqBadge">綁定 up_to_seq_no 防重複核銷</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Receipt ID</th>
+                  <th data-i18n="colTherapist">技師</th>
+                  <th>Up To Seq</th>
+                  <th data-i18n="colSettledAmt">本次收現</th>
+                  <th data-i18n="colRemaining">剩餘欠款</th>
+                  <th data-i18n="colMethod">方式</th>
+                  <th data-i18n="colTime">結算時間</th>
+                </tr>
+              </thead>
+              <tbody id="settlementsBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: CATALOG -->
+      <section id="tab-catalog" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h2 data-i18n="catalogTitle">服務目錄與抽成規則（已發佈版本 v<span id="catVerText">0</span>）</h2>
+            <button type="button" id="publishCatalogBtn" class="btn btn-primary btn-sm" data-i18n="btnPublishCatalog">Ed25519 簽章並發佈至 Node R</button>
+          </div>
+          <form id="catalogForm" class="inline-form">
+            <input type="hidden" id="catServiceId" />
+            <input id="catName" type="text" required placeholder="服務名稱 / Service Name" />
+            <input id="catDuration" type="number" min="0" max="1440" value="60" required placeholder="min" />
+            <input id="catPrice" type="number" step="0.01" min="0" value="120.00" required placeholder="Price" />
+            <select id="catCommType">
+              <option value="PERCENTAGE_BPS">% (BPS, e.g. 3500 = 35%)</option>
+              <option value="FIXED_CENTS">Fixed Cents (e.g. 2000 = $20)</option>
+            </select>
+            <input id="catCommVal" type="number" min="0" value="3500" required />
+            <button type="submit" class="btn btn-secondary btn-sm" data-i18n="btnAddService">新增 / 更新項目</button>
+          </form>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th data-i18n="colService">名稱</th>
+                  <th data-i18n="colDuration">時長</th>
+                  <th data-i18n="colPrice">建議價格</th>
+                  <th data-i18n="colRule">抽成規則</th>
+                  <th data-i18n="colAction">操作</th>
+                </tr>
+              </thead>
+              <tbody id="catalogBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: DEVICES & PAIRING -->
+      <section id="tab-devices" class="tab-panel">
+        <div class="two-col">
+          <div class="card">
+            <h2 data-i18n="bossPairingTitle">1. 老闆端配對碼（供技師 Node A 匯入）</h2>
+            <p class="hint-text" data-i18n="bossPairingDesc">包含老闆 Ed25519/X25519 公鑰與 Node R 連線資訊。</p>
+            <div id="bossQrBox" class="qr-box"></div>
+            <textarea id="bossPairingJson" rows="4" readonly class="mono-textarea"></textarea>
+            <div class="btn-row">
+              <button type="button" id="copyBossPairingBtn" class="btn btn-secondary btn-sm" data-i18n="btnCopyBossPairing">複製老闆配對 JSON</button>
+            </div>
+
+            <hr class="divider" />
+
+            <h3 data-i18n="bootstrapCliTitle">Node R 首次 Bootstrap 指令</h3>
+            <p class="hint-text" data-i18n="bootstrapCliDesc">若尚未在 Node R 註冊此老闆裝置，請於 Node R 執行：</p>
+            <textarea id="bootstrapCliBox" rows="3" readonly class="mono-textarea"></textarea>
+
+            <hr class="divider" />
+
+            <h3 data-i18n="shopSettingsTitle">門市與中繼設定</h3>
+            <form id="bossConfigForm">
+              <label class="field">
+                <span data-i18n="labelShopName">門市名稱</span>
+                <input id="cfgShopName" type="text" required />
+              </label>
+              <label class="field">
+                <span data-i18n="labelRelayUrl">Node R 位址</span>
+                <input id="cfgRelayUrl" type="url" required />
+              </label>
+              <button type="submit" class="btn btn-secondary btn-sm" data-i18n="btnSaveConfig">儲存設定</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <h2 data-i18n="regTherapistTitle">2. 登記新技師裝置（白名單）</h2>
+            <p class="hint-text" data-i18n="regTherapistDesc">貼上技師 Node A 產生的配對 JSON，即可一鍵寫入本地並同步至 Node R。</p>
+            <textarea id="pasteTherapistJson" rows="3" class="mono-textarea" placeholder='Paste Therapist Pairing JSON here...'></textarea>
+            <button type="button" id="parseTherapistBtn" class="btn btn-secondary btn-sm" style="margin:8px 0 14px;" data-i18n="btnParseJson">解析並填入欄位</button>
+
+            <form id="registerTherapistForm">
+              <div class="form-grid">
+                <label class="field">
+                  <span>Device ID</span>
+                  <input id="regDevId" type="text" required placeholder="T1001" />
+                </label>
+                <label class="field">
+                  <span data-i18n="colTherapist">技師名稱</span>
+                  <input id="regDevName" type="text" required placeholder="技師小美" />
+                </label>
+              </div>
+              <label class="field">
+                <span>Ed25519 Verify Public Key (hex)</span>
+                <input id="regVerifyPub" type="text" required minlength="64" maxlength="64" />
+              </label>
+              <label class="field">
+                <span>X25519 Encrypt Public Key (hex)</span>
+                <input id="regEncryptPub" type="text" required minlength="64" maxlength="64" />
+              </label>
+              <label class="field">
+                <span data-i18n="labelOverrideBps">專屬抽成覆寫 (BPS，可選，例如 4000 = 40%)</span>
+                <input id="regOverrideBps" type="number" min="0" max="10000" placeholder="留空則依目錄規則" />
+              </label>
+              <button type="submit" class="btn btn-primary" data-i18n="btnRegisterDevice">核准加入白名單並同步 Node R</button>
+            </form>
+
+            <hr class="divider" />
+
+            <h3 data-i18n="deviceListTitle">已登記技師裝置（即時撤銷）</h3>
+            <div id="deviceManageList" class="device-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: REPORTS & DISASTER RECOVERY -->
+      <section id="tab-recovery" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h2 data-i18n="reportsTitle">營運報表分析 (Daily / Weekly / Monthly)</h2>
+            <div class="btn-row">
+              <select id="reportPeriod" class="select-sm">
+                <option value="daily">Daily / 每日</option>
+                <option value="weekly">Weekly / 每週</option>
+                <option value="monthly">Monthly / 每月</option>
+                <option value="all">All Time / 全部</option>
+              </select>
+              <a class="btn btn-secondary btn-sm" href="/api/node-b/reports/export.csv" download data-i18n="btnExportCsv">匯出 CSV</a>
+            </div>
+          </div>
+          <div id="reportSummaryStrip" class="kpi-grid"></div>
+          <div class="two-col" style="margin-top:14px;">
+            <div>
+              <h3 data-i18n="byServiceTitle">熱門服務佔比</h3>
+              <div id="reportByService"></div>
+            </div>
+            <div>
+              <h3 data-i18n="byTherapistTitle">技師產值統計</h3>
+              <div id="reportByTherapist"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <h2 data-i18n="mnemonicTitle">BIP-39 24 字主助記詞 (HKDF-SHA256)</h2>
+            <p class="hint-text" data-i18n="mnemonicDesc">所有老闆私鑰與備份金鑰皆由這 24 字決定性衍生，請紙本抄寫妥善保管。</p>
+            <div class="btn-row" style="margin-bottom:10px;">
+              <button type="button" id="revealMnemonicBtn" class="btn btn-secondary btn-sm" data-i18n="btnRevealMnemonic">顯示 / 隱藏 24 字助記詞</button>
+            </div>
+            <div id="mnemonicBox" class="mnemonic-box hidden"></div>
+
+            <hr class="divider" />
+
+            <h3 data-i18n="recoverMnemonicTitle">換機還原主金鑰</h3>
+            <textarea id="importMnemonicInput" rows="3" class="mono-textarea" placeholder="Enter 24 BIP-39 words separated by spaces..."></textarea>
+            <button type="button" id="importMnemonicBtn" class="btn btn-danger btn-sm" style="margin-top:8px;" data-i18n="btnImportMnemonic">以助記詞重建主金鑰</button>
+          </div>
+
+          <div class="card">
+            <h2 data-i18n="backupTitle">零知識加密快照備份 (XChaCha20-Poly1305)</h2>
+            <p class="hint-text" data-i18n="backupDesc">僅持有同一組 24 字助記詞衍生的備份金鑰方可解密還原總帳、技師鏈與結算紀錄。</p>
+            <button type="button" id="exportBackupBtn" class="btn btn-primary btn-sm" data-i18n="btnExportBackup">下載加密快照 (.p2pbackup)</button>
+
+            <hr class="divider" />
+
+            <h3 data-i18n="restoreBackupTitle">從加密快照還原總帳</h3>
+            <input id="backupFileInput" type="file" accept=".p2pbackup,.json,.txt" style="margin-bottom:8px;" />
+            <textarea id="backupBlobInput" rows="4" class="mono-textarea" placeholder="Or paste .p2pbackup contents here..."></textarea>
+            <button type="button" id="restoreBackupBtn" class="btn btn-secondary btn-sm" style="margin-top:8px;" data-i18n="btnRestoreBackup">解密並還原快照</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Issue Settlement Modal -->
+  <div id="settleModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <h2 data-i18n="settleModalTitle">簽發加密回佣結算收據</h2>
+      <p id="settleTargetInfo" class="hint-text"></p>
+      <input type="hidden" id="settleDeviceId" />
+      <label class="field">
+        <span data-i18n="labelUpToSeq">核銷截止序號 (up_to_seq_no)</span>
+        <input id="settleUpToSeq" type="number" min="0" required />
+      </label>
+      <label class="field">
+        <span data-i18n="labelSettleAmount">本次實收現金金額</span>
+        <input id="settleAmount" type="number" step="0.01" min="0" required />
+      </label>
+      <label class="field">
+        <span data-i18n="colMethod">收款方式</span>
+        <select id="settleMethod">
+          <option value="CASH">CASH / 現金</option>
+          <option value="BANK_TRANSFER">BANK_TRANSFER / 轉帳</option>
+          <option value="EWALLET">EWALLET / 電子錢包</option>
+        </select>
+      </label>
+      <label class="field">
+        <span data-i18n="labelNote">備註</span>
+        <input id="settleNote" type="text" placeholder="例如：本週現金結算" />
+      </label>
+      <div class="btn-row">
+        <button type="button" class="btn btn-ghost" onclick="closeSettleModal()" data-i18n="btnCancel">取消</button>
+        <button type="button" id="confirmSettleBtn" class="btn btn-primary" data-i18n="btnConfirmSettle">簽章加密並推播至 Node R</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

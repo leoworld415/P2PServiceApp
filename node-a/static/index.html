@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Node A · 技師端 | Therapist Site</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-badge">A</div>
+        <div>
+          <h1 data-i18n="appTitle">技師工作台 · Node A</h1>
+          <div class="subtitle" id="headerIdentity">Loading...</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="langToggle" class="btn btn-ghost btn-sm" type="button">EN</button>
+        <button id="syncBtn" class="btn btn-primary btn-sm" type="button">
+          <span data-i18n="syncNow">立即同步</span>
+          <span id="pendingBadge" class="pill-count hidden">0</span>
+        </button>
+      </div>
+    </header>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <div id="unpairedBanner" class="alert alert-warn hidden">
+      <div>
+        <strong data-i18n="unpairedTitle">尚未與老闆端完成金鑰配對</strong>
+        <p data-i18n="unpairedDesc">請先至「裝置配對」貼上老闆端配對資料，並將本機配對資料提供給老闆登記。</p>
+      </div>
+      <button class="btn btn-sm btn-warning" type="button" onclick="switchTab('setup')" data-i18n="goSetup">前往配對</button>
+    </div>
+
+    <nav class="tabbar" role="tablist">
+      <button class="tab active" data-tab="record" onclick="switchTab('record')" data-i18n="tabRecord">記帳建檔</button>
+      <button class="tab" data-tab="ledger" onclick="switchTab('ledger')" data-i18n="tabLedger">個人紀錄</button>
+      <button class="tab" data-tab="settlements" onclick="switchTab('settlements')" data-i18n="tabSettlements">回佣對帳</button>
+      <button class="tab" data-tab="setup" onclick="switchTab('setup')" data-i18n="tabSetup">裝置配對</button>
+    </nav>
+
+    <main class="content">
+      <!-- TAB 1: NEW RECORD -->
+      <section id="tab-record" class="tab-panel active">
+        <div class="kpi-strip">
+          <div class="kpi-card">
+            <span class="kpi-label" data-i18n="kpiTotalRecords">累計筆數</span>
+            <strong id="kpiRecords">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label" data-i18n="kpiPendingUpload">待上傳</span>
+            <strong id="kpiPending">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label" data-i18n="kpiOutstanding">預估未結回佣</span>
+            <strong id="kpiOutstanding">$0.00</strong>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 data-i18n="catalogPickTitle">選擇服務項目（目錄版本 v<span id="catVerBadge">0</span>）</h2>
+            <span class="badge badge-teal" data-i18n="offlineFirst">離線可記帳</span>
+          </div>
+          <div id="catalogGrid" class="catalog-grid"></div>
+        </div>
+
+        <form id="recordForm" class="card">
+          <h2 data-i18n="recordDetailTitle">服務明細</h2>
+          <input type="hidden" id="serviceIdInput" />
+          <input type="hidden" id="commTypeInput" value="PERCENTAGE_BPS" />
+          <input type="hidden" id="commValInput" value="3000" />
+
+          <div class="form-grid">
+            <label class="field">
+              <span data-i18n="labelServiceName">服務名稱</span>
+              <input id="serviceNameInput" type="text" required placeholder="例如：全身指壓 60 分鐘" />
+            </label>
+            <label class="field">
+              <span data-i18n="labelDuration">時長（分鐘）</span>
+              <input id="durationInput" type="number" min="0" max="1440" value="60" required />
+            </label>
+            <label class="field">
+              <span data-i18n="labelPrice">實收金額</span>
+              <input id="priceInput" type="number" step="0.01" min="0.01" required placeholder="120.00" />
+            </label>
+            <label class="field">
+              <span data-i18n="labelEstComm">預估回佣（HALF_UP 整數分）</span>
+              <input id="estCommDisplay" type="text" readonly class="readonly-input" value="$0.00" />
+            </label>
+          </div>
+
+          <label class="field">
+            <span data-i18n="labelNote">備註（可選）</span>
+            <input id="noteInput" type="text" maxlength="500" placeholder="房號、加鐘或折扣說明" />
+          </label>
+
+          <label class="checkbox-row">
+            <input id="autoSyncCheck" type="checkbox" checked />
+            <span data-i18n="autoSyncAfterSave">建檔加密後自動嘗試同步至中繼站 (Node R)</span>
+          </label>
+
+          <div class="btn-row">
+            <button type="button" id="customerConfirmOpenBtn" class="btn btn-secondary" data-i18n="btnCustomerConfirm">客戶當面核對螢幕</button>
+            <button type="submit" class="btn btn-primary" data-i18n="btnSaveRecord">簽章加密並寫入本地鏈</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- TAB 2: LEDGER -->
+      <section id="tab-ledger" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h2 data-i18n="ledgerTitle">個人雜湊鏈紀錄（Append-Only 不可篡改）</h2>
+            <span class="hint-text" data-i18n="ledgerHint">輸錯請點「沖銷」建立負數沖銷單</span>
+          </div>
+          <div id="recordsList" class="record-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: SETTLEMENTS -->
+      <section id="tab-settlements" class="tab-panel">
+        <div class="kpi-strip">
+          <div class="kpi-card">
+            <span class="kpi-label" data-i18n="sumTotalComm">累計預估回佣</span>
+            <strong id="sumComm">$0.00</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label" data-i18n="sumTotalSettled">已結算回佣</span>
+            <strong id="sumSettled">$0.00</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label" data-i18n="sumSettledSeq">已核銷至序號</span>
+            <strong id="sumSeq">#0</strong>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 data-i18n="receiptsTitle">老闆簽發之加密結算收據</h2>
+            <span class="badge badge-green" data-i18n="e2eVerified">X25519 解密 + Ed25519 驗簽</span>
+          </div>
+          <div id="receiptsList" class="receipt-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 4: SETUP & PAIRING -->
+      <section id="tab-setup" class="tab-panel">
+        <div class="setup-grid">
+          <div class="card">
+            <h2 data-i18n="deviceProfileTitle">本機身份與中繼連線</h2>
+            <form id="profileForm">
+              <label class="field">
+                <span data-i18n="labelDeviceId">裝置 ID (Device ID)</span>
+                <input id="cfgDeviceId" type="text" required />
+                <small id="deviceIdLockHint" class="hint-text"></small>
+              </label>
+              <label class="field">
+                <span data-i18n="labelTherapistName">技師名稱</span>
+                <input id="cfgTherapistName" type="text" required />
+              </label>
+              <label class="field">
+                <span data-i18n="labelRelayUrl">Node R 中繼位址</span>
+                <input id="cfgRelayUrl" type="url" required />
+              </label>
+              <div class="btn-row">
+                <button type="submit" class="btn btn-primary btn-sm" data-i18n="btnSaveProfile">儲存設定</button>
+                <button type="button" id="pingRelayBtn" class="btn btn-secondary btn-sm" data-i18n="btnPingRelay">測試 Node R 連線</button>
+              </div>
+              <div id="relayHealthResult" class="mono-box hidden"></div>
+            </form>
+
+            <div class="key-meta">
+              <div><span data-i18n="keyVerify">Ed25519 驗簽公鑰</span><code id="metaVerifyPub"></code></div>
+              <div><span data-i18n="keyEncrypt">X25519 加密公鑰</span><code id="metaEncryptPub"></code></div>
+              <div><span data-i18n="keyBossStatus">老闆端配對狀態</span><code id="metaBossStatus"></code></div>
+              <div><span data-i18n="keyClockOffset">時鐘補償 (Clock Offset)</span><code id="metaClockOffset">0s</code></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2 data-i18n="myPairingTitle">1. 技師配對碼（交給老闆端登記）</h2>
+            <p class="hint-text" data-i18n="myPairingDesc">僅包含公鑰，私鑰永遠留在本機 SQLite。</p>
+            <div id="myQrContainer" class="qr-box"></div>
+            <textarea id="myPairingJson" rows="4" readonly class="mono-textarea"></textarea>
+            <button type="button" id="copyMyPairingBtn" class="btn btn-secondary btn-sm" data-i18n="btnCopyPairing">複製技師配對 JSON</button>
+
+            <hr class="divider" />
+
+            <h2 data-i18n="importBossTitle">2. 匯入老闆端配對碼</h2>
+            <p class="hint-text" data-i18n="importBossDesc">貼上老闆端 Node B 產生的配對 JSON，以取得老闆加密/驗簽公鑰與中繼設定。</p>
+            <textarea id="bossPairingInput" rows="4" class="mono-textarea" placeholder='{"boss_verify_pub_key":"...","boss_encrypt_pub_key":"..."}'></textarea>
+            <button type="button" id="importBossBtn" class="btn btn-primary btn-sm" data-i18n="btnImportBoss">匯入並鎖定老闆公鑰</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Customer Confirmation Modal (SSD v2.1 §3.4) -->
+  <div id="confirmModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card confirm-screen">
+      <div class="confirm-badge" data-i18n="custScreenBadge">客戶當面核對螢幕</div>
+      <h2 id="cmServiceName">—</h2>
+      <div class="confirm-details">
+        <div>
+          <span data-i18n="labelDuration">時長</span>
+          <strong id="cmDuration">60 min</strong>
+        </div>
+        <div>
+          <span data-i18n="labelPrice">金額</span>
+          <strong id="cmPrice" class="price-xl">$0.00</strong>
+        </div>
+      </div>
+      <p id="cmNote" class="confirm-note"></p>
+      <div class="btn-row">
+        <button type="button" class="btn btn-ghost" onclick="closeConfirmModal()" data-i18n="btnCancel">返回修改</button>
+        <button type="button" id="cmAcceptBtn" class="btn btn-primary btn-lg" data-i18n="btnCustAccept">客戶確認無誤並送出</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Reversal Modal (SSD v2.1 §3.4) -->
+  <div id="reversalModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <h2 data-i18n="reversalTitle">建立沖銷單 (Append-Only Reversal)</h2>
+      <p class="hint-text" id="revTargetSummary"></p>
+      <input type="hidden" id="revTargetId" />
+      <label class="field">
+        <span data-i18n="labelRevAmount">沖銷金額（輸入正數，系統將自動記為負數）</span>
+        <input id="revAmountInput" type="number" step="0.01" min="0.01" required />
+      </label>
+      <label class="field">
+        <span data-i18n="labelRevReason">沖銷原因（必填）</span>
+        <input id="revReasonInput" type="text" required placeholder="例如：金額輸入錯誤 / 客人取消" />
+      </label>
+      <div class="btn-row">
+        <button type="button" class="btn btn-ghost" onclick="closeReversalModal()" data-i18n="btnCancel">取消</button>
+        <button type="button" id="revSubmitBtn" class="btn btn-danger" data-i18n="btnSubmitReversal">確認簽發沖銷單</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

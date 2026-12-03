@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+pynacl
+pydantic
+pytest
+httpx
+mnemonic
+segno
