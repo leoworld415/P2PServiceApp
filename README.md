@@ -45,11 +45,11 @@ flowchart LR
     B -.->|"BIP-39 衍生備份金鑰加密"| S
 ```
 
-| 節點 | 預設位址 | 本地資料庫 | 持有金鑰與權限邊界 |
+| 節點 | 區網位址範例 | 本地資料庫 | 持有金鑰與權限邊界 |
 | :--- | :--- | :--- | :--- |
-| **Node A（技師端）** | `http://127.0.0.1:8001` | `data/node_a.db` (WAL) | 持有個人 `Ed25519` 簽章私鑰與 `X25519` 解密私鑰；僅能上傳本人加密紀錄、查詢本人狀態、同步目錄及解密「收件人為本人」的結算收據。 |
-| **Node R（盲遞中繼）** | `http://127.0.0.1:8000` | `data/node_r.db` (WAL) | 僅持有中繼 `Ed25519` 收件簽章金鑰與裝置公鑰白名單；驗證請求簽章、時間窗與持久化 Nonce；無解密私鑰。 |
-| **Node B（老闆端）** | `http://127.0.0.1:8002` | `data/node_b.db` (WAL) | 由 24 字 BIP-39 助記詞衍生 `Ed25519`、`X25519` 與備份 AEAD 金鑰；負責拉取解密、防弊稽核、銷毀佇列、目錄與收據簽發、裝置權限管理、報表與加密備份。 |
+| **Node A（技師端）** | `http://<NODE_R_IP>:8001` *(連線至 `http://<NODE_R_IP>:8000`)* | `data/node_a.db` (WAL) | 持有個人 `Ed25519` 簽章私鑰與 `X25519` 解密私鑰；僅能上傳本人加密紀錄、查詢本人狀態、同步目錄及解密「收件人為本人」的結算收據。 |
+| **Node R（盲遞中繼）** | `http://<NODE_R_IP>:8000` *(例：`192.168.1.10:8000`)* | `data/node_r.db` (WAL) | 僅持有中繼 `Ed25519` 收件簽章金鑰與裝置公鑰白名單；驗證請求簽章、時間窗與持久化 Nonce；無解密私鑰。 |
+| **Node B（老闆端）** | `http://<NODE_R_IP>:8002` *(連線至 `http://<NODE_R_IP>:8000`)* | `data/node_b.db` (WAL) | 由 24 字 BIP-39 助記詞衍生 `Ed25519`、`X25519` 與備份 AEAD 金鑰；負責拉取解密、防弊稽核、銷毀佇列、目錄與收據簽發、裝置權限管理、報表與加密備份。 |
 
 ---
 
@@ -103,35 +103,41 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 2. 一鍵啟動三端（含自動 Phase 0 配對）
+### 2. 一鍵啟動三端（自動偵測並指向 Node R 區網 IP）
 
 **Windows（雙擊或在終端機執行，免改 PowerShell ExecutionPolicy）：**
 
 ```powershell
+# 自動偵測本機區網 IP 作為 Node R 位址並完成 Phase 0 配對：
 .\start_all.bat
+
+# 或明確指定 Node R 的區網 IP（例如 192.168.1.10）：
+.\start_all.bat 192.168.1.10
 ```
 
-*(PowerShell 備用：`powershell -ExecutionPolicy Bypass -File .\start_all.ps1`)*
+*(PowerShell 備用：`powershell -ExecutionPolicy Bypass -File .\start_all.ps1 -RelayIp 192.168.1.10`)*
 
-啟動後開啟瀏覽器：
-- **Node A（技師端網站）**：`http://127.0.0.1:8001`
-- **Node B（老闆總控台）**：`http://127.0.0.1:8002`
-- **Node R（盲遞中繼健康檢查）**：`http://127.0.0.1:8000/api/v2/health`
+啟動後，Node A 與 Node B 會自動指向 `http://<NODE_R_IP>:8000`，同區網手機與電腦可直接開啟：
+- **Node A（技師端網站）**：`http://<NODE_R_IP>:8001`
+- **Node B（老闆總控台）**：`http://<NODE_R_IP>:8002`
+- **Node R（盲遞中繼健康檢查）**：`http://<NODE_R_IP>:8000/api/v2/health`
 
 <details>
-<summary>進階：Linux / macOS 手動啟動，或啟動第二位技師測試手動 QR / JSON 配對</summary>
+<summary>進階：Linux / macOS 多機區網手動啟動，或啟動第二位技師測試手動 QR / JSON 配對</summary>
+
+假設 Node R 筆電區網 IP 為 `192.168.1.10`：
 
 ```bash
-# 1. 完成 Phase 0 初始化與預設配對
-python bootstrap_demo.py
+# 1. （選用）完成 Phase 0 初始化與預設配對，指向 Node R IP
+python bootstrap_demo.py --relay-url http://192.168.1.10:8000
 
-# 2. 分別啟動三端
-python node-r/node_r.py serve --host 127.0.0.1 --port 8000 --db data/node_r.db
-python node-a/app.py --host 127.0.0.1 --port 8001 --db data/node_a.db
-python node-b/app.py --host 127.0.0.1 --port 8002 --db data/node_b.db
+# 2. 分別啟動三端（Node A / Node B 必須指向 Node R IP）
+python node-r/node_r.py serve --host 0.0.0.0 --port 8000 --db data/node_r.db
+python node-a/app.py --host 0.0.0.0 --port 8001 --db data/node_a.db --relay-url http://192.168.1.10:8000
+python node-b/app.py --host 0.0.0.0 --port 8002 --db data/node_b.db --relay-url http://192.168.1.10:8000
 
 # 3. 選用：再啟動第二位技師 Node A2（手動於 Node B「裝置與配對」頁配對）
-python node-a/app.py --host 127.0.0.1 --port 8003 --db data/node_a2.db --device-id T1002 --name "技師小琳"
+python node-a/app.py --host 0.0.0.0 --port 8003 --db data/node_a2.db --device-id T1002 --name "技師小琳" --relay-url http://192.168.1.10:8000
 ```
 
 </details>

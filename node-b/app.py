@@ -83,11 +83,12 @@ def _env_int(name: str, default: int) -> int:
 @dataclass
 class NodeBSettings:
     db_path: str = field(default_factory=lambda: _env("NODE_B_DB", "data/node_b.db"))
-    host: str = field(default_factory=lambda: _env("NODE_B_HOST", "127.0.0.1"))
+    host: str = field(default_factory=lambda: _env("NODE_B_HOST", "0.0.0.0"))
     port: int = field(default_factory=lambda: _env_int("NODE_B_PORT", 8002))
     default_device_id: str = field(default_factory=lambda: _env("NODE_B_DEVICE_ID", "BOSS_01"))
     default_shop_name: str = field(default_factory=lambda: _env("NODE_B_SHOP_NAME", "禪意養生館 · Zen Salon"))
-    default_relay_url: str = field(default_factory=lambda: _env("NODE_R_URL", "http://127.0.0.1:8000"))
+    default_relay_url: str = field(default_factory=lambda: _env("NODE_R_URL", "http://192.168.1.10:8000"))
+    force_relay_url: bool = False
     clock_skew_record_threshold_sec: int = 600
     relay_clock_anomaly_threshold_sec: int = 120
     http_transport: httpx.BaseTransport | None = None
@@ -235,6 +236,8 @@ def init_db(settings: NodeBSettings) -> None:
             _set_cfg(conn, "clock_offset", "0")
             _set_cfg(conn, "relay_clock_anomaly", "0")
             _set_cfg(conn, "catalog_version", "0")
+        elif settings.force_relay_url and settings.default_relay_url:
+            _set_cfg(conn, "relay_url", settings.default_relay_url.strip().rstrip("/"))
 
         cat_count = conn.execute("SELECT COUNT(*) AS n FROM catalog_items").fetchone()["n"]
         if cat_count == 0:
@@ -1512,7 +1515,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.shop_name:
         settings.default_shop_name = args.shop_name
     if args.relay_url:
-        settings.default_relay_url = args.relay_url
+        settings.default_relay_url = args.relay_url.strip().rstrip("/")
+        settings.force_relay_url = True
 
     import uvicorn
 

@@ -67,11 +67,12 @@ def _env_int(name: str, default: int) -> int:
 @dataclass
 class NodeASettings:
     db_path: str = field(default_factory=lambda: _env("NODE_A_DB", "data/node_a.db"))
-    host: str = field(default_factory=lambda: _env("NODE_A_HOST", "127.0.0.1"))
+    host: str = field(default_factory=lambda: _env("NODE_A_HOST", "0.0.0.0"))
     port: int = field(default_factory=lambda: _env_int("NODE_A_PORT", 8001))
     default_device_id: str = field(default_factory=lambda: _env("NODE_A_DEVICE_ID", "T1001"))
     default_name: str = field(default_factory=lambda: _env("NODE_A_NAME", "技師小美 / Therapist May"))
-    default_relay_url: str = field(default_factory=lambda: _env("NODE_R_URL", "http://127.0.0.1:8000"))
+    default_relay_url: str = field(default_factory=lambda: _env("NODE_R_URL", "http://192.168.1.10:8000"))
+    force_relay_url: bool = False
     http_transport: httpx.BaseTransport | None = None
 
 
@@ -196,6 +197,8 @@ def init_db(settings: NodeASettings) -> None:
             _set_cfg(conn, "boss_encrypt_pub_key", "")
             _set_cfg(conn, "catalog_version", "0")
             _set_cfg(conn, "clock_offset", "0")
+        elif settings.force_relay_url and settings.default_relay_url:
+            _set_cfg(conn, "relay_url", settings.default_relay_url.strip().rstrip("/"))
 
 
 class ProfileUpdateRequest(BaseModel):
@@ -842,7 +845,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.name:
         settings.default_name = args.name
     if args.relay_url:
-        settings.default_relay_url = args.relay_url
+        settings.default_relay_url = args.relay_url.strip().rstrip("/")
+        settings.force_relay_url = True
 
     import uvicorn
 
