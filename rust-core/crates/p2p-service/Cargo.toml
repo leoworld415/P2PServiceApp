@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.5", features = ["derive", "env"] }
 node-a-core = { path = "../node-a-core" }
 node-b-core = { path = "../node-b-core" }
 node-r-core = { path = "../node-r-core" }
