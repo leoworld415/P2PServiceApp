@@ -20,12 +20,12 @@ jobs:
         working-directory: rust-core
         run: |
           set +e
-          cargo test --workspace --color=never -- --nocapture > /tmp/cargo.log 2>&1
+          cargo test --workspace --color=never --message-format=short -- --nocapture > /tmp/cargo.log 2>&1
           rc=$?
           cat /tmp/cargo.log
           if [ $rc -ne 0 ]; then
-            tail -n 35 /tmp/cargo.log | while IFS= read -r line; do
-              [ -n "$line" ] && echo "::error::$line"
+            grep -E "(error\[|error:|FAILED|panicked)" /tmp/cargo.log | head -n 9 | while IFS= read -r line; do
+              echo "::error::$line"
             done
             exit $rc
           fi
