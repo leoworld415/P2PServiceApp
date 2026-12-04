@@ -251,3 +251,89 @@ async fn test_rust_core_full_five_closed_loops() {
     assert_eq!(ok_res["restored_ledger"], 4);
     assert_eq!(ok_res["restored_settlements"], 1);
 }
+
+#[tokio::test]
+async fn test_rust_boss_pin_auth_and_hardening() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b_set = NodeBSettings::from_env();
+    b_set.db_path = dir.path().join("node_b_pin.db").to_string_lossy().to_string();
+    b_set.boss_pin = Some("246810".to_string());
+    let b_url = spawn_router(node_b_core::create_router(b_set)).await;
+
+    let http = reqwest::Client::new();
+
+    // Unauthenticated status
+    let st: Value = http.get(format!("{b_url}/api/node-b/auth/status")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(st["pin_enabled"], true);
+    assert_eq!(st["authenticated"], false);
+
+    // Protected endpoints return 401 before login
+    assert_eq!(http.get(format!("{b_url}/api/node-b/state")).send().await.unwrap().status(), 401);
+    assert_eq!(http.get(format!("{b_url}/api/node-b/recovery/mnemonic")).send().await.unwrap().status(), 401);
+
+    // Wrong PIN returns 401
+    assert_eq!(
+        http.post(format!("{b_url}/api/node-b/auth/login")).json(&json!({"pin": "000000"})).send().await.unwrap().status(),
+        401
+    );
+
+    // Correct PIN sets HttpOnly cookie
+    let login = http.post(format!("{b_url}/api/node-b/auth/login")).json(&json!({"pin": "246810"})).send().await.unwrap();
+    assert_eq!(login.status(), 200);
+    let set_cookie = login.headers().get("set-cookie").unwrap().to_str().unwrap().to_string();
+    assert!(set_cookie.contains("node_b_session="));
+    assert!(set_cookie.to_ascii_lowercase().contains("httponly"));
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+    // Authenticated request succeeds
+    let ok_state = http
+        .get(format!("{b_url}/api/node-b/state"))
+        .header("Cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_state.status(), 200);
+    let ok_json: Value = ok_state.json().await.unwrap();
+    assert_eq!(ok_json["profile"]["pin_enabled"], true);
+
+    // Unsafe device_id rejected
+    let bad_dev = http
+        .post(format!("{b_url}/api/node-b/devices/register"))
+        .header("Cookie", &cookie_pair)
+        .json(&json!({
+            "device_id": "T1' OR 1=1",
+            "display_name": "Bad",
+            "verify_pub_key": "00".repeat(32),
+            "encrypt_pub_key": "11".repeat(32),
+            "sync_to_relay": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_dev.status(), 400);
+
+    // Logout revokes session
+    let logout = http
+        .post(format!("{b_url}/api/node-b/auth/logout"))
+        .header("Cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), 200);
+    assert_eq!(
+        http.get(format!("{b_url}/api/node-b/state")).header("Cookie", &cookie_pair).send().await.unwrap().status(),
+        401
+    );
+
+    // Node A rejects unsafe device_id
+    let mut a_set = NodeASettings::from_env();
+    a_set.db_path = dir.path().join("node_a_hard.db").to_string_lossy().to_string();
+    let a_url = spawn_router(node_a_core::create_router(a_set)).await;
+    let bad_a = http
+        .post(format!("{a_url}/api/node-a/config/profile"))
+        .json(&json!({"device_id": "T1<script>"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_a.status(), 400);
+}

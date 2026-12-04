@@ -5,7 +5,9 @@ edition.workspace = true
 
 [dependencies]
 axum = "0.7"
+axum-server = { version = "0.7", features = ["tls-rustls"] }
 base64 = "0.22"
+fs2 = "0.4"
 ipnet = "2.10"
 p2p-crypto = { path = "../p2p-crypto" }
 rusqlite = { version = "0.32", features = ["bundled"] }

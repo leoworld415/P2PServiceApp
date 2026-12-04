@@ -19,8 +19,9 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::Utc;
 use p2p_crypto::{
     calculate_commission_cents, ed25519_verify_hex, generate_ed25519_keypair,
-    generate_x25519_keypair, make_qr_svg, open_envelope, seal_envelope, sign_http_request,
-    validate_ed25519_pub_hex, validate_x25519_pub_hex, verify_relay_receipt, GENESIS_HASH,
+    generate_x25519_keypair, is_safe_id, make_qr_svg, open_envelope, seal_envelope,
+    sign_http_request, validate_ed25519_pub_hex, validate_x25519_pub_hex, verify_relay_receipt,
+    GENESIS_HASH,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
@@ -528,16 +529,23 @@ async fn update_profile(
         Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     if let Some(dev_id) = req.device_id {
+        let dev_clean = dev_id.trim();
+        if !is_safe_id(dev_clean) {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "device_id may only contain letters, numbers, '.', '_', and '-'",
+            );
+        }
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM local_records", [], |r| r.get(0))
             .unwrap_or(0);
-        if count > 0 && dev_id.trim() != get_cfg(&conn, "device_id", "") {
+        if count > 0 && dev_clean != get_cfg(&conn, "device_id", "") {
             return json_err(
                 StatusCode::BAD_REQUEST,
                 "Cannot change device_id after records exist (hash chain bound)",
             );
         }
-        let _ = set_cfg(&conn, "device_id", dev_id.trim());
+        let _ = set_cfg(&conn, "device_id", dev_clean);
     }
     if let Some(name) = req.therapist_name {
         let _ = set_cfg(&conn, "therapist_name", name.trim());
@@ -961,7 +969,9 @@ async fn sync_with_relay(State(state): State<Arc<AppState>>) -> Response {
             if let Some(cat_upd) = dl.get("catalog_update").filter(|v| !v.is_null()) {
                 let p_json = cat_upd["payload_json"].as_str().unwrap_or("");
                 let b_sig = cat_upd["boss_signature"].as_str().unwrap_or("");
-                if !boss_verify_pub.is_empty() && !ed25519_verify_hex(&boss_verify_pub, p_json.as_bytes(), b_sig) {
+                if boss_verify_pub.is_empty() {
+                    errors.push("Rejected catalog update: Boss public key not paired (fail-closed)".into());
+                } else if !ed25519_verify_hex(&boss_verify_pub, p_json.as_bytes(), b_sig) {
                     errors.push("Rejected catalog update: invalid Boss signature".into());
                 } else if let Ok(cat_obj) = serde_json::from_str::<Value>(p_json) {
                     let new_ver = cat_upd["version"].as_i64().unwrap_or(cur_cat_ver + 1);

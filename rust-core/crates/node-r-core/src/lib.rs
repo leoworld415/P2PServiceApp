@@ -50,10 +50,13 @@ pub struct NodeRSettings {
     pub clock_skew: i64,
     pub max_envelope: usize,
     pub pending_cap: i64,
+    pub min_free_bytes: u64,
     pub max_body: usize,
     pub fetch_limit_max: i64,
     pub allowed_cidrs: Vec<IpNet>,
     pub enforce_cidr: bool,
+    pub ssl_cert: Option<String>,
+    pub ssl_key: Option<String>,
     pub node_a_port: u16,
     pub node_b_port: u16,
 }
@@ -88,14 +91,48 @@ impl NodeRSettings {
             clock_skew: env_i64("NODE_R_CLOCK_SKEW", 300),
             max_envelope: env_usize("NODE_R_MAX_ENVELOPE", 64 * 1024),
             pending_cap: env_i64("NODE_R_PENDING_CAP", 5000),
+            min_free_bytes: env_u64("NODE_R_DISK_MIN_FREE", 200 * 1024 * 1024),
             max_body: env_usize("NODE_R_MAX_BODY", 128 * 1024),
             fetch_limit_max: 200,
             allowed_cidrs,
             enforce_cidr,
+            ssl_cert: std::env::var("NODE_R_SSL_CERT").ok().filter(|v| !v.is_empty()),
+            ssl_key: std::env::var("NODE_R_SSL_KEY").ok().filter(|v| !v.is_empty()),
             node_a_port: env_u16("NODE_A_PORT", 8001),
             node_b_port: env_u16("NODE_B_PORT", 8002),
         }
     }
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn disk_free_bytes(db_path: &str) -> u64 {
+    let dir = Path::new(db_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let _ = std::fs::create_dir_all(dir);
+    fs2::available_space(dir).unwrap_or(u64::MAX)
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn is_valid_host_token(h: &str) -> bool {
+    !h.is_empty()
+        && h.len() <= 253
+        && h.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
 }
 
 fn env_str(name: &str, default: &str) -> String {
@@ -576,7 +613,7 @@ async fn store_portal(
 ) -> Html<String> {
     let host_hdr = header_str(&headers, "host").unwrap_or("");
     let host_only = host_hdr.split(':').next().unwrap_or("").trim();
-    let host_ip = if !host_only.is_empty()
+    let host_ip = if is_valid_host_token(host_only)
         && !matches!(host_only, "127.0.0.1" | "localhost" | "0.0.0.0" | "::1")
     {
         host_only.to_string()
@@ -584,11 +621,18 @@ async fn store_portal(
         detect_lan_ip()
     };
 
-    let relay_url = format!("http://{}:{}", host_ip, settings.port);
-    let node_a_url = format!("http://{}:{}", host_ip, settings.node_a_port);
-    let node_b_url = format!("http://{}:{}", host_ip, settings.node_b_port);
-    let qr_a = make_qr_svg(&node_a_url);
-    let qr_b = make_qr_svg(&node_b_url);
+    let scheme = if settings.ssl_cert.is_some() && settings.ssl_key.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    let relay_url = html_escape(&format!("{scheme}://{}:{}", host_ip, settings.port));
+    let node_a_raw = format!("http://{}:{}", host_ip, settings.node_a_port);
+    let node_b_raw = format!("http://{}:{}", host_ip, settings.node_b_port);
+    let node_a_url = html_escape(&node_a_raw);
+    let node_b_url = html_escape(&node_b_raw);
+    let qr_a = make_qr_svg(&node_a_raw);
+    let qr_b = make_qr_svg(&node_b_raw);
 
     Html(format!(
         r#"<!DOCTYPE html>
@@ -710,6 +754,9 @@ async fn uplink_records(
     };
     if envelope.len() > settings.max_envelope {
         return json_err(StatusCode::PAYLOAD_TOO_LARGE, "envelope too large");
+    }
+    if settings.min_free_bytes > 0 && disk_free_bytes(&settings.db_path) < settings.min_free_bytes {
+        return json_err(StatusCode::INSUFFICIENT_STORAGE, "insufficient storage");
     }
 
     let received_at = unix_now().to_string();
@@ -1446,18 +1493,39 @@ pub async fn serve(settings: NodeRSettings) -> Result<(), Box<dyn std::error::Er
     init_db(&settings.db_path)?;
     let (_, relay_pub) = get_relay_identity(&settings.db_path)?;
     let addr: SocketAddr = format!("{}:{}", settings.host, settings.port).parse()?;
-    tracing::info!(
-        "Node R (Rust Core) listening on http://{} (relay_pub={}...)",
-        addr,
-        &relay_pub[..16]
-    );
+    let ssl_cert = settings.ssl_cert.clone();
+    let ssl_key = settings.ssl_key.clone();
     let app = create_router(settings);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+
+    match (ssl_cert, ssl_key) {
+        (Some(cert), Some(key)) => {
+            tracing::info!(
+                "Node R (Rust Core TLS) listening on https://{} (relay_pub={}...)",
+                addr,
+                &relay_pub[..16]
+            );
+            let tls_cfg = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
+            axum_server::bind_rustls(addr, tls_cfg)
+                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                .await?;
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err("both --ssl-cert and --ssl-key are required".into());
+        }
+        (None, None) => {
+            tracing::info!(
+                "Node R (Rust Core) listening on http://{} (relay_pub={}...)",
+                addr,
+                &relay_pub[..16]
+            );
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -1507,6 +1575,7 @@ mod tests {
         let mut settings = NodeRSettings::from_env();
         settings.db_path = db.clone();
         settings.enforce_cidr = false;
+        settings.min_free_bytes = 0;
 
         let (t1_sk, t1_pub) = generate_ed25519_keypair();
         let (t2_sk, t2_pub) = generate_ed25519_keypair();
@@ -1527,10 +1596,18 @@ mod tests {
 
         let p = app
             .clone()
-            .oneshot(HttpRequest::builder().uri("/").body(Body::empty()).unwrap())
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/")
+                    .header("host", "<script>alert(1)</script>:8000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(p.status(), StatusCode::OK);
+        let p_html = String::from_utf8(p.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert!(!p_html.contains("<script>"));
 
         // Uplink record
         let body = serde_json::to_vec(&json!({
@@ -1611,5 +1688,30 @@ mod tests {
         let sync_t1_json: Value =
             serde_json::from_slice(&sync_t1.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(sync_t1_json["my_receipts"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_node_r_disk_space_guard_returns_507() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("node_r_lowdisk.db").to_string_lossy().to_string();
+        let mut settings = NodeRSettings::from_env();
+        settings.db_path = db.clone();
+        settings.enforce_cidr = false;
+        settings.min_free_bytes = u64::MAX;
+
+        let (t1_sk, t1_pub) = generate_ed25519_keypair();
+        register_device(&db, "T1", "THERAPIST", &t1_pub, "", "May", ACTIVE).unwrap();
+
+        let app = create_router(settings);
+        let body = serde_json::to_vec(&json!({
+            "client_record_id": "rec-lowdisk",
+            "encrypted_envelope": B64.encode(b"opaque")
+        }))
+        .unwrap();
+        let up = app
+            .oneshot(signed_req(&t1_sk, "T1", "POST", "/api/v2/uplink/records", body))
+            .await
+            .unwrap();
+        assert_eq!(up.status(), StatusCode::INSUFFICIENT_STORAGE);
     }
 }

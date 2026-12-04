@@ -48,6 +48,9 @@ enum Commands {
         /// Skip automatic Phase 0 bootstrap pairing
         #[arg(long, default_value_t = false)]
         no_bootstrap: bool,
+        /// Boss access PIN protecting Node B UI/API on LAN
+        #[arg(long, env = "NODE_B_PIN")]
+        pin: Option<String>,
     },
     /// Run or administer Node R (Blind Relay) standalone
     NodeR {
@@ -83,6 +86,9 @@ enum Commands {
         shop_name: String,
         #[arg(long)]
         relay_url: Option<String>,
+        /// Boss access PIN protecting Node B UI/API on LAN
+        #[arg(long, env = "NODE_B_PIN")]
+        pin: Option<String>,
     },
     /// Initialize databases and perform Phase 0 public-key pairing
     Bootstrap {
@@ -109,6 +115,10 @@ enum NodeRAction {
         port: u16,
         #[arg(long, default_value = "data/node_r.db")]
         db: String,
+        #[arg(long)]
+        ssl_cert: Option<String>,
+        #[arg(long)]
+        ssl_key: Option<String>,
     },
     Register {
         #[arg(long)]
@@ -281,6 +291,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 node_a_port,
                 node_b_port,
                 no_bootstrap,
+                pin,
             } => {
                 let ip = relay_ip.unwrap_or_else(detect_lan_ip);
                 let relay_url = format!("http://{ip}:{relay_port}");
@@ -311,6 +322,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 b_settings.port = node_b_port;
                 b_settings.default_relay_url = relay_url.clone();
                 b_settings.force_relay_url = true;
+                if let Some(p) = pin {
+                    b_settings.boss_pin = Some(p);
+                }
 
                 println!("\n============================================================");
                 println!("  P2PServiceApp Rust Core v2.1 (Single-Binary Low-RAM Mode)");
@@ -343,12 +357,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 b_task.abort();
             }
             Commands::NodeR {
-                action: NodeRAction::Serve { host, port, db },
+                action: NodeRAction::Serve { host, port, db, ssl_cert, ssl_key },
             } => {
                 let mut s = NodeRSettings::from_env();
                 s.host = host;
                 s.port = port;
                 s.db_path = db;
+                if ssl_cert.is_some() {
+                    s.ssl_cert = ssl_cert;
+                }
+                if ssl_key.is_some() {
+                    s.ssl_key = ssl_key;
+                }
                 if let Err(e) = node_r_core::serve(s).await {
                     eprintln!("Node R error: {e}");
                     std::process::exit(1);
@@ -384,6 +404,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 device_id,
                 shop_name,
                 relay_url,
+                pin,
             } => {
                 let mut s = NodeBSettings::from_env();
                 s.host = host;
@@ -394,6 +415,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(u) = relay_url {
                     s.default_relay_url = u;
                     s.force_relay_url = true;
+                }
+                if let Some(p) = pin {
+                    s.boss_pin = Some(p);
                 }
                 if let Err(e) = node_b_core::serve(s).await {
                     eprintln!("Node B error: {e}");

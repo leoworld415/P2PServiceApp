@@ -26,13 +26,19 @@ rust-core/
     └── p2p-service/            # 統一單一執行檔（subcommands: all / node-r / node-a / node-b / bootstrap）
 ```
 
-## 使用方式（完全免裝 Python！）
+## 超簡易安裝方式（完全免裝 Python！）
 
-### 方式一：從 GitHub Actions 直接下載編譯好的執行檔（無 IT 背景推薦）
-1. 前往 GitHub 專案 **Actions → Rust Core CI & Release Binaries** 下載對應系統的 `p2p-service`（Windows 為 `p2p-service.exe`，Ubuntu 舊筆電為 `p2p-service`）。
-2. Windows 放進專案目錄後直接**雙擊 [`start_rust_core.bat`](../start_rust_core.bat)**（或直接執行 `p2p-service.exe all`）即可啟動全部三端並開啟門市 QR 連線首頁！
+### 方式一：Windows 單檔雙擊啟動（無 IT 背景推薦）
+1. 前往 GitHub 專案 **Actions → Rust Core CI & Release Binaries** 下載 `p2p-service-windows-x86_64`（約 2.5 MB），解壓後將 `p2p-service.exe` 放進本資料夾。
+2. 直接**雙擊 [`start_rust_core.bat`](../start_rust_core.bat)**，首次啟動輸入一組 **4 碼以上老闆密碼 (Boss PIN)**，就會自動啟動全部三端並開啟門市 QR 連線首頁！
 
-### 方式二：自行編譯（Ubuntu 舊筆電 / Linux / Windows）
+### 方式二：Ubuntu / Debian 老舊筆電一行全自動安裝（開機自動常駐）
+```bash
+curl -fsSL https://raw.githubusercontent.com/leoworld415/P2PServiceApp/feat/rust-core/install_rust_ubuntu.sh | bash
+```
+腳本會自動完成：安裝執行檔、引導設定老闆密碼（權限 `600`）、僅對私有區網開放 `8000-8002` UFW 防火牆、並註冊 `MemoryMax=64M` 的 `systemd` 常駐服務。
+
+### 方式三：自行編譯（進階開發者）
 
 ```bash
 cd rust-core
@@ -43,15 +49,15 @@ cargo build --release --bin p2p-service
 編譯完成後的執行檔位於 `rust-core/target/release/p2p-service`（Windows 為 `.exe`）：
 
 ```bash
-# 單一輕量行程同時啟動 Node R (:8000)、Node A (:8001)、Node B (:8002)
-./rust-core/target/release/p2p-service all --threads 2
+# 單一輕量行程同時啟動 Node R (:8000)、Node A (:8001)、Node B (:8002)，並啟用老闆密碼保護
+NODE_B_PIN=246810 ./rust-core/target/release/p2p-service all --threads 2
 
-# 或在舊筆電上只跑超低記憶體 Node R 盲遞中繼（約 5 MB RAM）
+# 或在舊筆電上只跑超低記憶體 Node R 盲遞中繼（支援可選 TLS HTTPS）
 ./rust-core/target/release/p2p-service node-r serve --host 0.0.0.0 --port 8000 --db data/node_r.db
 
 # 獨立啟動 Node A / Node B（指向 Node R 區網 IP）
 ./rust-core/target/release/p2p-service node-a --relay-url http://192.168.1.10:8000 --device-id T1001 --name "技師小美"
-./rust-core/target/release/p2p-service node-b --relay-url http://192.168.1.10:8000
+NODE_B_PIN=246810 ./rust-core/target/release/p2p-service node-b --relay-url http://192.168.1.10:8000
 ```
 
 ## Ubuntu 舊筆電 systemd 常駐服務範例（超省電 24/7）

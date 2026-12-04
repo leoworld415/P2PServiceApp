@@ -7,12 +7,13 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
-    extract::{Path as AxumPath, Query, State},
-    http::{header, StatusCode},
+    extract::{Path as AxumPath, Query, Request, State},
+    http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
@@ -21,9 +22,10 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::{DateTime, Duration, Timelike, Utc};
 use p2p_crypto::{
     calculate_commission_cents, decrypt_backup_snapshot, derive_boss_keys_from_mnemonic,
-    ed25519_sign_hex, encrypt_backup_snapshot, generate_boss_mnemonic, jcs_canonicalize,
-    make_qr_svg, open_envelope, seal_envelope, sign_http_request, validate_ed25519_pub_hex,
-    validate_x25519_pub_hex, verify_relay_receipt, GENESIS_HASH,
+    ed25519_sign_hex, encrypt_backup_snapshot, generate_boss_mnemonic, hash_pin, is_safe_id,
+    jcs_canonicalize, make_qr_svg, open_envelope, seal_envelope, sign_http_request,
+    validate_ed25519_pub_hex, validate_x25519_pub_hex, verify_pin, verify_relay_receipt,
+    GENESIS_HASH,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
@@ -51,6 +53,7 @@ pub struct NodeBSettings {
     pub default_shop_name: String,
     pub default_relay_url: String,
     pub force_relay_url: bool,
+    pub boss_pin: Option<String>,
     pub clock_skew_record_threshold_sec: i64,
     pub relay_clock_anomaly_threshold_sec: i64,
 }
@@ -71,6 +74,7 @@ impl NodeBSettings {
             default_shop_name: env_str("NODE_B_SHOP_NAME", "禪意養生館 · Zen Salon"),
             default_relay_url: env_str("NODE_R_URL", "http://192.168.1.10:8000"),
             force_relay_url: false,
+            boss_pin: std::env::var("NODE_B_PIN").ok().filter(|v| !v.trim().is_empty()),
             clock_skew_record_threshold_sec: 600,
             relay_clock_anomaly_threshold_sec: 120,
         }
@@ -226,6 +230,12 @@ pub fn init_db(settings: &NodeBSettings) -> rusqlite::Result<()> {
         set_cfg(&conn, "catalog_version", "0")?;
     } else if settings.force_relay_url && !settings.default_relay_url.is_empty() {
         set_cfg(&conn, "relay_url", settings.default_relay_url.trim_end_matches('/'))?;
+    }
+
+    if let Some(ref pin) = settings.boss_pin {
+        if !pin.trim().is_empty() {
+            set_cfg(&conn, "boss_pin_hash", &hash_pin(pin.trim()))?;
+        }
     }
 
     let cat_count: i64 = conn
@@ -420,9 +430,70 @@ fn therapist_financials(conn: &Connection, device_id: &str) -> (i64, i64, i64, i
 // HTTP Helpers
 // ---------------------------------------------------------------------------
 
+const SESSION_COOKIE_NAME: &str = "node_b_session";
+const SESSION_TTL_SECS: i64 = 12 * 3600;
+
 struct AppState {
     settings: NodeBSettings,
     http: reqwest::Client,
+    sessions: Mutex<HashMap<String, i64>>,
+}
+
+fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let mut kv = part.trim().splitn(2, '=');
+        if let (Some(k), Some(v)) = (kv.next(), kv.next()) {
+            if k.trim() == SESSION_COOKIE_NAME {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_session_valid(state: &AppState, headers: &HeaderMap) -> bool {
+    let Some(token) = extract_session_cookie(headers) else {
+        return false;
+    };
+    let Ok(mut map) = state.sessions.lock() else {
+        return false;
+    };
+    let now = unix_now();
+    match map.get(&token).copied() {
+        Some(exp) if exp >= now => true,
+        Some(_) => {
+            map.remove(&token);
+            false
+        }
+        None => false,
+    }
+}
+
+fn stored_pin_hash(db_path: &str) -> String {
+    open_conn(db_path)
+        .map(|c| get_cfg(&c, "boss_pin_hash", ""))
+        .unwrap_or_default()
+}
+
+async fn boss_pin_auth_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    if path.starts_with("/api/node-b/")
+        && !matches!(
+            path,
+            "/api/node-b/auth/status" | "/api/node-b/auth/login" | "/api/node-b/auth/logout"
+        )
+    {
+        let stored = stored_pin_hash(&state.settings.db_path);
+        if !stored.is_empty() && !is_session_valid(&state, req.headers()) {
+            return json_err(StatusCode::UNAUTHORIZED, "Boss PIN authentication required");
+        }
+    }
+    next.run(req).await
 }
 
 fn json_err(code: StatusCode, msg: impl Into<String>) -> Response {
@@ -612,6 +683,93 @@ struct RestoreBackupReq {
     backup_blob: String,
 }
 
+#[derive(Deserialize)]
+struct PinLoginReq {
+    pin: String,
+}
+
+#[derive(Deserialize)]
+struct SetPinReq {
+    new_pin: String,
+    current_pin: Option<String>,
+}
+
+async fn auth_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let stored = stored_pin_hash(&state.settings.db_path);
+    let pin_enabled = !stored.is_empty();
+    Json(json!({
+        "pin_enabled": pin_enabled,
+        "authenticated": !pin_enabled || is_session_valid(&state, &headers),
+    }))
+    .into_response()
+}
+
+async fn auth_login(State(state): State<Arc<AppState>>, Json(req): Json<PinLoginReq>) -> Response {
+    let stored = stored_pin_hash(&state.settings.db_path);
+    if stored.is_empty() {
+        return Json(json!({ "status": "success", "pin_enabled": false })).into_response();
+    }
+    if !verify_pin(req.pin.trim(), &stored) {
+        return json_err(StatusCode::UNAUTHORIZED, "Invalid Boss PIN");
+    }
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    if let Ok(mut map) = state.sessions.lock() {
+        map.insert(token.clone(), unix_now() + SESSION_TTL_SECS);
+    }
+    let cookie = format!(
+        "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_TTL_SECS}"
+    );
+    (
+        [(header::SET_COOKIE, cookie)],
+        Json(json!({ "status": "success", "authenticated": true })),
+    )
+        .into_response()
+}
+
+async fn auth_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(token) = extract_session_cookie(&headers) {
+        if let Ok(mut map) = state.sessions.lock() {
+            map.remove(&token);
+        }
+    }
+    let cookie = format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+    (
+        [(header::SET_COOKIE, cookie)],
+        Json(json!({ "status": "success" })),
+    )
+        .into_response()
+}
+
+async fn auth_set_pin(State(state): State<Arc<AppState>>, Json(req): Json<SetPinReq>) -> Response {
+    let new_pin = req.new_pin.trim();
+    if new_pin.len() < 4 || new_pin.len() > 128 {
+        return json_err(StatusCode::BAD_REQUEST, "PIN must be at least 4 characters");
+    }
+    let stored = stored_pin_hash(&state.settings.db_path);
+    if !stored.is_empty() {
+        let cur = req.current_pin.as_deref().unwrap_or("").trim();
+        if cur.is_empty() || !verify_pin(cur, &stored) {
+            return json_err(StatusCode::UNAUTHORIZED, "Current PIN is incorrect");
+        }
+    }
+    if let Ok(conn) = open_conn(&state.settings.db_path) {
+        let _ = set_cfg(&conn, "boss_pin_hash", &hash_pin(new_pin));
+    }
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    if let Ok(mut map) = state.sessions.lock() {
+        map.clear();
+        map.insert(token.clone(), unix_now() + SESSION_TTL_SECS);
+    }
+    let cookie = format!(
+        "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_TTL_SECS}"
+    );
+    (
+        [(header::SET_COOKIE, cookie)],
+        Json(json!({ "status": "success", "pin_enabled": true })),
+    )
+        .into_response()
+}
+
 // ---------------------------------------------------------------------------
 // Route Handlers
 // ---------------------------------------------------------------------------
@@ -640,7 +798,6 @@ async fn get_state(State(state): State<Arc<AppState>>) -> Response {
     });
     let pairing_json = serde_json::to_string(&pairing_payload).unwrap_or_default();
 
-    let mut audit_counts: HashMap<String, i64> = HashMap::new();
     let ledger: Vec<Value> = conn
         .prepare("SELECT record_id, device_id, therapist_name, seq_no, prev_hash, record_hash, catalog_version, record_type, reversal_target_id, service_id, service_name, duration_minutes, custom_price_cents, applied_commission_bps, commission_due_cents, note, client_timestamp, customer_confirmed_at, relay_id, relay_received_at, relay_sig, audit_flags, imported_at FROM master_ledger ORDER BY imported_at DESC, seq_no DESC LIMIT 500")
         .ok()
@@ -648,48 +805,64 @@ async fn get_state(State(state): State<Arc<AppState>>) -> Response {
             s.query_map([], |r| {
                 let flags_raw: String = r.get::<_, Option<String>>(21)?.unwrap_or_else(|| "[]".into());
                 let flags: Vec<String> = serde_json::from_str(&flags_raw).unwrap_or_default();
-                Ok((
-                    flags.clone(),
-                    json!({
-                        "record_id": r.get::<_, String>(0)?,
-                        "device_id": r.get::<_, String>(1)?,
-                        "therapist_name": r.get::<_, String>(2)?,
-                        "seq_no": r.get::<_, i64>(3)?,
-                        "prev_hash": r.get::<_, String>(4)?,
-                        "record_hash": r.get::<_, String>(5)?,
-                        "catalog_version": r.get::<_, i64>(6)?,
-                        "record_type": r.get::<_, String>(7)?,
-                        "reversal_target_id": r.get::<_, Option<String>>(8)?,
-                        "service_id": r.get::<_, Option<String>>(9)?.unwrap_or_default(),
-                        "service_name": r.get::<_, String>(10)?,
-                        "duration_minutes": r.get::<_, i64>(11)?,
-                        "custom_price_cents": r.get::<_, i64>(12)?,
-                        "applied_commission_bps": r.get::<_, i64>(13)?,
-                        "commission_due_cents": r.get::<_, i64>(14)?,
-                        "note": r.get::<_, Option<String>>(15)?.unwrap_or_default(),
-                        "client_timestamp": r.get::<_, String>(16)?,
-                        "customer_confirmed_at": r.get::<_, Option<String>>(17)?,
-                        "relay_id": r.get::<_, Option<i64>>(18)?,
-                        "relay_received_at": r.get::<_, String>(19)?,
-                        "relay_sig": r.get::<_, String>(20)?,
-                        "audit_flags": flags,
-                        "imported_at": r.get::<_, String>(22)?,
-                    }),
-                ))
+                Ok(json!({
+                    "record_id": r.get::<_, String>(0)?,
+                    "device_id": r.get::<_, String>(1)?,
+                    "therapist_name": r.get::<_, String>(2)?,
+                    "seq_no": r.get::<_, i64>(3)?,
+                    "prev_hash": r.get::<_, String>(4)?,
+                    "record_hash": r.get::<_, String>(5)?,
+                    "catalog_version": r.get::<_, i64>(6)?,
+                    "record_type": r.get::<_, String>(7)?,
+                    "reversal_target_id": r.get::<_, Option<String>>(8)?,
+                    "service_id": r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                    "service_name": r.get::<_, String>(10)?,
+                    "duration_minutes": r.get::<_, i64>(11)?,
+                    "custom_price_cents": r.get::<_, i64>(12)?,
+                    "applied_commission_bps": r.get::<_, i64>(13)?,
+                    "commission_due_cents": r.get::<_, i64>(14)?,
+                    "note": r.get::<_, Option<String>>(15)?.unwrap_or_default(),
+                    "client_timestamp": r.get::<_, String>(16)?,
+                    "customer_confirmed_at": r.get::<_, Option<String>>(17)?,
+                    "relay_id": r.get::<_, Option<i64>>(18)?,
+                    "relay_received_at": r.get::<_, String>(19)?,
+                    "relay_sig": r.get::<_, String>(20)?,
+                    "audit_flags": flags,
+                    "imported_at": r.get::<_, String>(22)?,
+                }))
             })
             .ok()
-            .map(|iter| {
-                let mut out = Vec::new();
-                for (flags, item) in iter.filter_map(|x| x.ok()) {
-                    for f in flags {
-                        *audit_counts.entry(f).or_insert(0) += 1;
-                    }
-                    out.push(item);
-                }
-                out
-            })
+            .map(|iter| iter.filter_map(|x| x.ok()).collect())
         })
         .unwrap_or_default();
+
+    // Full-table SQL aggregation (never truncated by UI LIMIT 500 / LIMIT 200)
+    let (total_records_all, total_orders, total_rev, total_comm): (i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN record_type = 'SERVICE' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(custom_price_cents), 0),
+                    COALESCE(SUM(commission_due_cents), 0)
+             FROM master_ledger",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap_or((0, 0, 0, 0));
+
+    let mut audit_counts: HashMap<String, i64> = HashMap::new();
+    if let Ok(mut s) = conn.prepare("SELECT audit_flags FROM master_ledger WHERE audit_flags IS NOT NULL AND audit_flags != '[]'") {
+        if let Ok(iter) = s.query_map([], |r| r.get::<_, String>(0)) {
+            for raw in iter.filter_map(|x| x.ok()) {
+                for f in serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default() {
+                    *audit_counts.entry(f).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    let total_settled: i64 = conn
+        .query_row("SELECT COALESCE(SUM(amount_received_cents), 0) FROM boss_settlements", [], |r| r.get(0))
+        .unwrap_or(0);
 
     let therapists: Vec<Value> = conn
         .prepare("SELECT device_id, therapist_name, verify_pub_key, encrypt_pub_key, verified_seq_no, verified_record_hash, commission_override_bps, status, updated_at FROM therapist_chain_state ORDER BY status ASC, device_id ASC")
@@ -785,12 +958,9 @@ async fn get_state(State(state): State<Arc<AppState>>) -> Response {
         })
         .unwrap_or_default();
 
-    let total_orders = ledger.iter().filter(|r| r["record_type"] == "SERVICE").count();
-    let total_rev: i64 = ledger.iter().filter_map(|r| r["custom_price_cents"].as_i64()).sum();
-    let total_comm: i64 = ledger.iter().filter_map(|r| r["commission_due_cents"].as_i64()).sum();
-    let total_settled: i64 = settlements.iter().filter_map(|s| s["amount_received_cents"].as_i64()).sum();
     let total_alerts: i64 = audit_counts.values().sum();
     let active_therapists = therapists.iter().filter(|t| t["status"] == "ACTIVE").count();
+    let pin_enabled = !get_cfg(&conn, "boss_pin_hash", "").is_empty();
 
     let bootstrap_cmd = format!(
         "p2p-service node-r register --device-id {boss_device_id} --role BOSS --pubkey {verify_pub} --encrypt-pubkey {encrypt_pub}"
@@ -807,6 +977,7 @@ async fn get_state(State(state): State<Arc<AppState>>) -> Response {
             "catalog_version": get_cfg(&conn, "catalog_version", "0").parse::<i64>().unwrap_or(0),
             "clock_offset": get_cfg(&conn, "clock_offset", "0").parse::<i64>().unwrap_or(0),
             "relay_clock_anomaly": get_cfg(&conn, "relay_clock_anomaly", "0") == "1",
+            "pin_enabled": pin_enabled,
             "bootstrap_cli": bootstrap_cmd,
             "engine": "rust-core-2.1"
         },
@@ -816,7 +987,7 @@ async fn get_state(State(state): State<Arc<AppState>>) -> Response {
             "qr_svg": make_qr_svg(&pairing_json),
         },
         "summary": {
-            "total_records": ledger.len(),
+            "total_records": total_records_all,
             "total_service_orders": total_orders,
             "total_revenue_cents": total_rev,
             "total_commission_due_cents": total_comm,
@@ -858,6 +1029,13 @@ async fn register_therapist(
     State(state): State<Arc<AppState>>,
     Json(req): Json<RegisterTherapistReq>,
 ) -> Response {
+    let dev_id = req.device_id.trim().to_string();
+    if !is_safe_id(&dev_id) {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "device_id may only contain letters, numbers, '.', '_', and '-'",
+        );
+    }
     let vpub = match validate_ed25519_pub_hex(&req.verify_pub_key) {
         Ok(v) => v,
         Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
@@ -866,7 +1044,6 @@ async fn register_therapist(
         Ok(v) => v,
         Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let dev_id = req.device_id.trim().to_string();
     let d_name = req.display_name.trim().to_string();
 
     {
@@ -1926,13 +2103,21 @@ pub fn create_router(settings: NodeBSettings) -> Router {
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .expect("reqwest client");
-    let state = Arc::new(AppState { settings, http });
+    let state = Arc::new(AppState {
+        settings,
+        http,
+        sessions: Mutex::new(HashMap::new()),
+    });
 
     Router::new()
         .route("/", get(serve_index))
         .route("/static/styles.css", get(serve_css))
         .route("/static/app.js", get(serve_js))
         .route("/static/manifest.json", get(serve_manifest))
+        .route("/api/node-b/auth/status", get(auth_status))
+        .route("/api/node-b/auth/login", post(auth_login))
+        .route("/api/node-b/auth/logout", post(auth_logout))
+        .route("/api/node-b/auth/set-pin", post(auth_set_pin))
         .route("/api/node-b/state", get(get_state))
         .route("/api/node-b/config", post(update_config))
         .route("/api/node-b/devices/register", post(register_therapist))
@@ -1948,6 +2133,7 @@ pub fn create_router(settings: NodeBSettings) -> Router {
         .route("/api/node-b/recovery/import-mnemonic", post(import_mnemonic))
         .route("/api/node-b/backup/export", post(export_backup))
         .route("/api/node-b/backup/restore", post(restore_backup))
+        .layer(middleware::from_fn_with_state(state.clone(), boss_pin_auth_middleware))
         .with_state(state)
 }
 

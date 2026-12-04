@@ -20,11 +20,13 @@ use chacha20poly1305::{
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
 use qrcode::{render::svg, EcLevel, QrCode};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
 
@@ -645,6 +647,71 @@ pub fn decrypt_backup_snapshot(blob: &[u8], backup_key_hex: &str) -> Result<Valu
         .read_to_end(&mut plaintext)
         .map_err(|_| CryptoError::DecryptionFailed)?;
     Ok(serde_json::from_slice(&plaintext)?)
+}
+
+// ---------------------------------------------------------------------------
+// Boss Access PIN Hashing (PBKDF2-HMAC-SHA256, 100k rounds — Python compatible)
+// ---------------------------------------------------------------------------
+
+type HmacSha256 = Hmac<Sha256>;
+
+fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut salt_block = Vec::with_capacity(salt.len() + 4);
+    salt_block.extend_from_slice(salt);
+    salt_block.extend_from_slice(&1u32.to_be_bytes());
+
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(password).expect("HMAC key");
+    mac.update(&salt_block);
+    let mut u: [u8; 32] = mac.finalize().into_bytes().into();
+    let mut out = u;
+
+    for _ in 1..iterations {
+        let mut mac_i = <HmacSha256 as Mac>::new_from_slice(password).expect("HMAC key");
+        mac_i.update(&u);
+        u = mac_i.finalize().into_bytes().into();
+        for (o, b) in out.iter_mut().zip(u.iter()) {
+            *o ^= *b;
+        }
+    }
+    out
+}
+
+pub fn hash_pin(pin: &str) -> String {
+    let mut salt = [0u8; 16];
+    OsRng.fill_bytes(&mut salt);
+    let dk = pbkdf2_hmac_sha256_32(pin.as_bytes(), &salt, 100_000);
+    format!("pbkdf2_sha256${}${}", hex::encode(salt), hex::encode(dk))
+}
+
+pub fn verify_pin(pin: &str, stored: &str) -> bool {
+    let mut parts = stored.splitn(3, '$');
+    let Some(scheme) = parts.next() else {
+        return false;
+    };
+    let Some(salt_hex) = parts.next() else {
+        return false;
+    };
+    let Some(hash_hex) = parts.next() else {
+        return false;
+    };
+    if scheme != "pbkdf2_sha256" {
+        return false;
+    }
+    let Ok(salt) = hex::decode(salt_hex) else {
+        return false;
+    };
+    let Ok(expected) = hex::decode(hash_hex) else {
+        return false;
+    };
+    let dk = pbkdf2_hmac_sha256_32(pin.as_bytes(), &salt, 100_000);
+    expected.len() == 32 && bool::from(dk.ct_eq(&expected))
+}
+
+pub fn is_safe_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 // ---------------------------------------------------------------------------

@@ -22,11 +22,22 @@
       </div>
       <div class="topbar-actions">
         <button id="langToggle" class="btn btn-ghost btn-sm" type="button">EN</button>
+        <button id="lockBtn" class="btn btn-ghost btn-sm hidden" type="button" data-i18n="btnLock">鎖定</button>
         <button id="syncBtn" class="btn btn-accent btn-sm" type="button" data-i18n="btnFetchSync">拉取密文並稽核</button>
       </div>
     </header>
 
     <div id="toast" class="toast hidden"></div>
+
+    <div id="pinWarnBanner" class="alert alert-danger hidden" style="background:#fffbeb;border-color:#fcd34d;color:#92400e;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+        <div>
+          <strong data-i18n="pinWarnTitle">安全提醒：尚未設定老闆存取 PIN 碼</strong>
+          <p data-i18n="pinWarnDesc">若此電腦開放區網存取，建議立即設定老闆 PIN 碼，避免他人直接進入總控台或檢視助記詞。</p>
+        </div>
+        <button class="btn btn-primary btn-sm" type="button" onclick="switchTab('devices')" data-i18n="btnGoSetPin">前往設定 PIN</button>
+      </div>
+    </div>
 
     <div id="clockAnomalyBanner" class="alert alert-danger hidden">
       <div>
@@ -210,6 +221,22 @@
               </label>
               <button type="submit" class="btn btn-secondary btn-sm" data-i18n="btnSaveConfig">儲存設定</button>
             </form>
+
+            <hr class="divider" />
+
+            <h3 data-i18n="bossPinTitle">老闆總控台存取 PIN 碼保護</h3>
+            <p class="hint-text" data-i18n="bossPinDesc">設定至少 4 碼 PIN，保護總帳、結算收據與 24 字 BIP-39 助記詞不被區網他人存取。</p>
+            <form id="setPinForm">
+              <label class="field hidden" id="currentPinField">
+                <span data-i18n="labelCurrentPin">目前 PIN 碼</span>
+                <input id="currentPinInput" type="password" autocomplete="current-password" />
+              </label>
+              <label class="field">
+                <span data-i18n="labelNewPin">新 PIN 碼（至少 4 碼）</span>
+                <input id="newPinInput" type="password" minlength="4" required autocomplete="new-password" />
+              </label>
+              <button type="submit" class="btn btn-primary btn-sm" data-i18n="btnSavePin">設定 / 更新 PIN 碼</button>
+            </form>
           </div>
 
           <div class="card">
@@ -343,6 +370,19 @@
         <button type="button" class="btn btn-ghost" onclick="closeSettleModal()" data-i18n="btnCancel">取消</button>
         <button type="button" id="confirmSettleBtn" class="btn btn-primary" data-i18n="btnConfirmSettle">簽章加密並推播至 Node R</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Boss PIN Lock Overlay (P0 Security Hardening) -->
+  <div id="pinLockOverlay" class="modal hidden" role="dialog" aria-modal="true" style="background:rgba(15,23,42,0.92);z-index:200;">
+    <div class="modal-card" style="text-align:center;max-width:380px;">
+      <div style="width:48px;height:48px;border-radius:14px;background:#0f3d3e;color:#6ee7b7;display:inline-flex;align-items:center;justify-content:center;font-weight:800;font-size:1.3rem;margin-bottom:10px;">B</div>
+      <h2 data-i18n="pinLockTitle" style="margin-bottom:6px;">老闆總控台已鎖定</h2>
+      <p class="hint-text" data-i18n="pinLockDesc">請輸入老闆存取 PIN 碼解鎖總帳與管理功能。</p>
+      <form id="pinLoginForm" style="margin-top:14px;">
+        <input id="pinLoginInput" type="password" required placeholder="PIN" style="width:100%;padding:12px;border-radius:10px;border:1px solid #cbd5e1;font-size:1.1rem;text-align:center;letter-spacing:0.2em;margin-bottom:12px;" autocomplete="current-password" />
+        <button type="submit" class="btn btn-primary" style="width:100%;" data-i18n="btnUnlock">解鎖進入總控台</button>
+      </form>
     </div>
   </div>
 

@@ -11,11 +11,13 @@ ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 flate2 = "1.0"
 hex = "0.4"
 hkdf = "0.12"
+hmac = "0.12"
 qrcode = "0.14"
 rand = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+subtle = "2.6"
 thiserror = "2.0"
 uuid = { version = "1.11", features = ["v4"] }
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }

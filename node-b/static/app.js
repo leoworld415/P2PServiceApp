@@ -77,6 +77,18 @@ const I18N = {
     cleanOk: "全數正常 (OK)",
     noData: "暫無資料",
     copied: "已複製到剪貼簿",
+    btnLock: "鎖定",
+    pinWarnTitle: "安全提醒：尚未設定老闆存取 PIN 碼",
+    pinWarnDesc: "若此電腦開放區網存取，建議立即設定老闆 PIN 碼，避免他人直接進入總控台或檢視助記詞。",
+    btnGoSetPin: "前往設定 PIN",
+    bossPinTitle: "老闆總控台存取 PIN 碼保護",
+    bossPinDesc: "設定至少 4 碼 PIN，保護總帳、結算收據與 24 字 BIP-39 助記詞不被區網他人存取。",
+    labelCurrentPin: "目前 PIN 碼",
+    labelNewPin: "新 PIN 碼（至少 4 碼）",
+    btnSavePin: "設定 / 更新 PIN 碼",
+    pinLockTitle: "老闆總控台已鎖定",
+    pinLockDesc: "請輸入老闆存取 PIN 碼解鎖總帳與管理功能。",
+    btnUnlock: "解鎖進入總控台",
   },
   en: {
     appTitle: "Boss Authority · Node B",
@@ -156,6 +168,18 @@ const I18N = {
     cleanOk: "All Clear (OK)",
     noData: "No records yet",
     copied: "Copied to clipboard",
+    btnLock: "Lock",
+    pinWarnTitle: "Security Notice: Boss Access PIN Not Set",
+    pinWarnDesc: "Set a Boss PIN immediately if this host is reachable on LAN to protect the master ledger and 24-word mnemonic.",
+    btnGoSetPin: "Set PIN Now",
+    bossPinTitle: "Boss Console Access PIN Protection",
+    bossPinDesc: "Require a PIN (min 4 chars) before accessing ledger, settlements, or 24-word BIP-39 mnemonic.",
+    labelCurrentPin: "Current PIN",
+    labelNewPin: "New PIN (min 4 chars)",
+    btnSavePin: "Save / Update PIN",
+    pinLockTitle: "Boss Console Locked",
+    pinLockDesc: "Enter Boss Access PIN to unlock the master ledger and controls.",
+    btnUnlock: "Unlock Console",
   }
 };
 
@@ -184,12 +208,24 @@ function showToast(msg, isError = false) {
 
 async function api(path, options = {}) {
   const resp = await fetch(path, {
+    credentials: "same-origin",
     headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
   });
   const data = await resp.json().catch(() => ({}));
+  if (resp.status === 401 && path !== "/api/node-b/auth/login") {
+    showPinLock(true);
+    throw new Error(data.detail || "Boss PIN required");
+  }
   if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
   return data;
+}
+
+function showPinLock(locked) {
+  document.getElementById("pinLockOverlay").classList.toggle("hidden", !locked);
+  if (locked) {
+    setTimeout(() => document.getElementById("pinLoginInput").focus(), 50);
+  }
 }
 
 function applyI18n() {
@@ -287,7 +323,7 @@ function renderTherapistsAndSettlements() {
           <div><span>${t("colSettledAmt")}</span><strong>${fmtMoney(th.total_settled_cents)}</strong></div>
           <div><span>${t("kpiOutstanding")}</span><strong style="color:#059669">${fmtMoney(th.outstanding_balance_cents)}</strong></div>
         </div>
-        <button type="button" class="btn btn-primary btn-sm" onclick="openSettleModal('${th.device_id}')">${t("btnSettle")}</button>
+        <button type="button" class="btn btn-primary btn-sm" data-action="open-settle" data-id="${escapeHtml(th.device_id)}">${t("btnSettle")}</button>
       </div>
     `).join("");
   }
@@ -324,7 +360,7 @@ function renderTherapistsAndSettlements() {
             <span class="badge ${isAct ? "badge-green" : "badge-red"}">${th.status}</span>
             <div style="font-size:0.72rem;color:#64748b;font-family:monospace">Ed25519: ${th.verify_pub_key.slice(0, 16)}… · X25519: ${(th.encrypt_pub_key || "").slice(0, 16)}…</div>
           </div>
-          <button type="button" class="btn btn-sm ${isAct ? "btn-danger" : "btn-accent"}" onclick="toggleDeviceStatus('${th.device_id}', '${isAct ? "REVOKED" : "ACTIVE"}')">
+          <button type="button" class="btn btn-sm ${isAct ? "btn-danger" : "btn-accent"}" data-action="toggle-device" data-id="${escapeHtml(th.device_id)}" data-status="${isAct ? "REVOKED" : "ACTIVE"}">
             ${isAct ? t("btnRevoke") : t("btnReactivate")}
           </button>
         </div>
@@ -352,7 +388,7 @@ function renderCatalog() {
         <td>${fmtMoney(c.suggested_price_cents)}</td>
         <td>${rule}</td>
         <td>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="deleteCatalogItem('${c.service_id}')">${t("btnDelete")}</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="delete-catalog" data-id="${escapeHtml(c.service_id)}">${t("btnDelete")}</button>
         </td>
       </tr>
     `;
@@ -365,6 +401,9 @@ function renderState() {
   const s = state.summary;
 
   document.getElementById("headerIdentity").textContent = `${p.boss_device_id} · ${p.shop_name}`;
+  document.getElementById("pinWarnBanner").classList.toggle("hidden", Boolean(p.pin_enabled));
+  document.getElementById("lockBtn").classList.toggle("hidden", !p.pin_enabled);
+  document.getElementById("currentPinField").classList.toggle("hidden", !p.pin_enabled);
   const banner = document.getElementById("clockAnomalyBanner");
   banner.classList.toggle("hidden", !p.relay_clock_anomaly);
   if (p.relay_clock_anomaly) {
@@ -673,4 +712,70 @@ document.getElementById("restoreBackupBtn").addEventListener("click", async () =
   }
 });
 
-loadState().catch((e) => showToast(e.message, true));
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-action]");
+  if (!btn) return;
+  const action = btn.dataset.action;
+  const id = btn.dataset.id || "";
+  if (action === "open-settle") openSettleModal(id);
+  else if (action === "toggle-device") toggleDeviceStatus(id, btn.dataset.status || "REVOKED");
+  else if (action === "delete-catalog") deleteCatalogItem(id);
+});
+
+document.getElementById("pinLoginForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const pin = document.getElementById("pinLoginInput").value;
+  try {
+    await api("/api/node-b/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ pin }),
+    });
+    document.getElementById("pinLoginInput").value = "";
+    showPinLock(false);
+    await loadState();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+document.getElementById("lockBtn").addEventListener("click", async () => {
+  try {
+    await api("/api/node-b/auth/logout", { method: "POST" });
+  } catch (_) {}
+  showPinLock(true);
+});
+
+document.getElementById("setPinForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const currentPin = document.getElementById("currentPinInput").value;
+  const newPin = document.getElementById("newPinInput").value;
+  try {
+    await api("/api/node-b/auth/set-pin", {
+      method: "POST",
+      body: JSON.stringify({ new_pin: newPin, current_pin: currentPin || null }),
+    });
+    document.getElementById("currentPinInput").value = "";
+    document.getElementById("newPinInput").value = "";
+    showToast("Boss PIN updated & locked!");
+    await loadState();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+async function bootstrapNodeB() {
+  applyI18n();
+  try {
+    const auth = await api("/api/node-b/auth/status");
+    if (auth.pin_enabled && !auth.authenticated) {
+      showPinLock(true);
+      return;
+    }
+    showPinLock(false);
+    await loadState();
+  } catch (e) {
+    showToast(e.message, true);
+  }
+}
+
+bootstrapNodeB();

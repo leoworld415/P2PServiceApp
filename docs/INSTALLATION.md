@@ -1,12 +1,37 @@
-# Installation Guide（新手安裝與使用指南）
+# Installation Guide（新手超簡易安裝與使用指南）
 
-本系統專為**無 IT 背景的門市人員與老闆**設計：**手機完全免安裝任何程式**，店內電腦也只需「點兩下滑鼠」即可自動完成安裝與啟動！
+本系統專為**無 IT 背景的門市人員與老闆**設計：**手機完全免安裝任何程式**，店內電腦也只需「點兩下滑鼠」或「貼上一行指令」即可在 3 分鐘內完成安裝與啟動！
 
 ---
 
-## 🌟 最簡單方式：門市 3 步驟上手（推薦！完全不用打指令）
+## ⚡ 方案 A（最簡單 · 強烈推薦）：Rust 單檔免裝版（免裝 Python · 適合老舊電腦）
 
-只需要在**店內一台 Windows 電腦（作為 Node R 中繼機）**完成一次設定，技師與老闆手機直接掃 QR Code 就能用：
+**只需要一個 ~2.5 MB 的執行檔，完全不需要安裝 Python，老舊雙核 2 GB 筆電也能流暢跑 24/7！**
+
+### 🖥️ Windows 店內電腦（3 步驟，免打任何指令）
+1. 前往 GitHub **[Actions → Rust Core CI & Release Binaries](https://github.com/leoworld415/P2PServiceApp/actions/workflows/rust-core.yml)** 下載 `p2p-service-windows-x86_64`，解壓縮後將 `p2p-service.exe` 放進本專案資料夾。
+2. 滑鼠**點兩下 [`start_rust_core.bat`](../start_rust_core.bat)**：
+   - 第一次啟動會請您輸入一組 **4 碼以上「老闆密碼（Boss PIN）」**，保護 Node B 總帳與 24 字助記詞不被店內其他人打開。
+   - 程式會自動偵測店內電腦區網 IP、完成自動配對，並打開 **「門市掃碼連線首頁」**。
+3. **技師與老闆手機直接掃 QR Code**（連上同一個 Wi-Fi 即可，手機免裝 App）！
+
+> **若手機掃碼後顯示無法連線**：對 **[`open_firewall_ports.bat`](../open_firewall_ports.bat)** 點**滑鼠右鍵** → **「以系統管理員身分執行」** 一次，並確認 Windows Wi-Fi 設為「私人網路」。
+
+### 🐧 Ubuntu / Debian 老舊筆電（一行全自動安裝，開機自動常駐）
+在老舊 Ubuntu 筆電打開終端機，貼上這一行按 Enter 即可全自動安裝、設定老闆密碼、開放店內區網防火牆、並註冊開機自動啟動（限制記憶體上限 64 MB）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/leoworld415/P2PServiceApp/feat/rust-core/install_rust_ubuntu.sh | bash
+```
+（或下載原始碼後執行 `bash install_rust_ubuntu.sh`）
+
+安裝完成後畫面會直接印出 **門市 QR 連線首頁網址**（例如 `http://192.168.1.10:8000/`），手機直接開啟或掃碼就能用！
+
+---
+
+## 🐍 方案 B：Python 一鍵安裝版（Windows 雙擊啟動）
+
+如果您想使用 Python 原始碼版，只需要在**店內一台 Windows 電腦（作為 Node R 中繼機）**完成一次設定：
 
 ### 第 1 步：在店內電腦安裝 Python（僅需一次）
 1. 下載 Python：https://www.python.org/downloads/windows/ （點選 **Download Python 3.12.x**）。
@@ -15,7 +40,7 @@
 ### 第 2 步：下載並雙擊一鍵啟動
 1. 前往本專案 [Releases](https://github.com/leoworld415/P2PServiceApp/releases) 下載最新原始碼 ZIP 並解壓縮（例如解壓到 `D:\P2PServiceApp`）。
 2. 打開資料夾，滑鼠直接**點兩下 [`install_and_start_all.bat`](../install_and_start_all.bat)**。
-   - 第一次開啟會自動安裝所需套件（約 1～2 分鐘，之後啟動只需 3 秒）。
+   - 第一次開啟會自動安裝所需套件（約 1～2 分鐘，之後啟動只需 3 秒），並請您設定一組 **老闆密碼（Boss PIN）**。
    - 會自動偵測店內電腦的區網 IP、完成自動配對，並自動在瀏覽器打開 **「門市掃碼連線首頁」**！
 
 > **若手機掃碼後顯示無法連線**：回到資料夾，對 **[`open_firewall_ports.bat`](../open_firewall_ports.bat)** 點**滑鼠右鍵** → 選擇 **「以系統管理員身分執行」** 一次，並確認電腦的 Wi-Fi 設為「私人網路」即可！
@@ -24,7 +49,7 @@
 1. 確認手機已連上**跟店內電腦同一個 Wi-Fi**。
 2. 打開手機相機，掃描店內電腦瀏覽器畫面上的 QR Code：
    - **技師手機** → 掃左邊 **Node A（技師工作台）** QR Code。
-   - **老闆手機** → 掃右邊 **Node B（老闆總控台）** QR Code。
+   - **老闆手機** → 掃右邊 **Node B（老闆總控台）** QR Code（輸入剛剛設定的老闆密碼即可進入）。
 3. 在手機瀏覽器點選 **「加入主畫面 / Add to Home Screen」**，以後桌面就會出現圖示，像一般 App 一樣一鍵打開！
 
 ---

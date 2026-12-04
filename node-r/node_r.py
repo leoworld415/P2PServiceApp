@@ -625,7 +625,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def _detect_portal_host(request: Request) -> str:
         req_host = (request.url.hostname or "").strip()
-        if req_host and req_host not in {"127.0.0.1", "localhost", "0.0.0.0", "::1"}:
+        if (
+            req_host
+            and req_host not in {"127.0.0.1", "localhost", "0.0.0.0", "::1"}
+            and all(c.isalnum() or c in ".-" for c in req_host)
+            and len(req_host) <= 253
+        ):
             return req_host
         rfc1918 = (
             ipaddress.ip_network("192.168.0.0/16"),

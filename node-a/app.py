@@ -16,6 +16,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -25,6 +26,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Generator
+from urllib.parse import quote
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -52,6 +54,7 @@ from shared.crypto_v21 import (  # noqa: E402
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
 def _env(name: str, default: str) -> str:
@@ -402,13 +405,19 @@ def create_app(settings: NodeASettings | None = None) -> FastAPI:
         current: NodeASettings = request.app.state.settings
         with connect(current.db_path) as conn:
             if req.device_id is not None:
+                dev_clean = req.device_id.strip()
+                if not SAFE_ID_RE.match(dev_clean):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="device_id may only contain letters, numbers, '.', '_', and '-'",
+                    )
                 count = conn.execute("SELECT COUNT(*) AS n FROM local_records").fetchone()["n"]
-                if count > 0 and req.device_id.strip() != _get_cfg(conn, "device_id"):
+                if count > 0 and dev_clean != _get_cfg(conn, "device_id"):
                     raise HTTPException(
                         status_code=400,
                         detail="Cannot change device_id after records exist (hash chain bound)",
                     )
-                _set_cfg(conn, "device_id", req.device_id.strip())
+                _set_cfg(conn, "device_id", dev_clean)
             if req.therapist_name is not None:
                 _set_cfg(conn, "therapist_name", req.therapist_name.strip())
             if req.relay_url is not None:
@@ -697,7 +706,7 @@ def create_app(settings: NodeASettings | None = None) -> FastAPI:
                         conn,
                         "GET",
                         "/api/v2/uplink/status",
-                        query=f"?client_record_id={rec_id}",
+                        query=f"?client_record_id={quote(rec_id, safe='')}",
                     )
                     if resp.status_code == 200 and resp.json().get("state") == "acked":
                         conn.execute(
@@ -722,7 +731,11 @@ def create_app(settings: NodeASettings | None = None) -> FastAPI:
                     if cat_upd is not None:
                         payload_json = cat_upd["payload_json"]
                         boss_sig = cat_upd["boss_signature"]
-                        if boss_verify_pub and not ed25519_verify_hex(
+                        if not boss_verify_pub:
+                            report["errors"].append(
+                                "Rejected catalog update: Boss public key not paired (fail-closed)"
+                            )
+                        elif not ed25519_verify_hex(
                             boss_verify_pub, payload_json.encode("utf-8"), boss_sig
                         ):
                             report["errors"].append("Rejected catalog update: invalid Boss signature")
