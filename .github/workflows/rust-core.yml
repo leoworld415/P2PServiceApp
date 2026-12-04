@@ -1,0 +1,84 @@
+name: Rust Core CI & Release Binaries
+
+on:
+  push:
+    branches: [feat/rust-core, main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-interop:
+    name: Rust Unit/Integration Tests + Python Interop
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust workspace tests (crypto, node-r, full 5-closed-loop)
+        working-directory: rust-core
+        run: cargo test --workspace -- --nocapture
+
+      - name: Build optimized release binary (Linux x86_64)
+        working-directory: rust-core
+        run: |
+          cargo build --release --bin p2p-service
+          ls -lh target/release/p2p-service
+
+      - name: Setup Python and verify Rust <-> Python crypto interop
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python deps & run cross-language BIP-39 HKDF verification
+        run: |
+          pip install -r requirements.txt
+          pytest -q node-r/test_node_r.py tests/test_closed_loop.py
+          python - <<'EOF'
+          import json, subprocess, sys
+          sys.path.insert(0, ".")
+          from shared.crypto_v21 import derive_boss_keys_from_mnemonic, generate_boss_mnemonic
+          phrase = generate_boss_mnemonic()
+          py_keys = derive_boss_keys_from_mnemonic(phrase)
+          out = subprocess.check_output(
+              ["rust-core/target/release/p2p-service", "verify-mnemonic", "--mnemonic", phrase],
+              text=True,
+          )
+          rs_keys = json.loads(out)
+          assert rs_keys["verify_pub_hex"] == py_keys.verify_pub_hex, f"Ed25519 mismatch: {rs_keys} vs {py_keys}"
+          assert rs_keys["encrypt_pub_hex"] == py_keys.encrypt_pub_hex, f"X25519 mismatch: {rs_keys} vs {py_keys}"
+          assert rs_keys["backup_key_hex"] == py_keys.backup_key_hex, f"Backup key mismatch: {rs_keys} vs {py_keys}"
+          print("INTEROP OK: Rust p2p-crypto == Python crypto_v21 byte-for-byte!")
+          EOF
+
+      - name: Upload Linux release binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: p2p-service-linux-x86_64
+          path: rust-core/target/release/p2p-service
+
+  build-windows:
+    name: Build Windows x86_64 Single Executable
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust workspace tests on Windows
+        working-directory: rust-core
+        run: cargo test --workspace
+
+      - name: Build optimized release binary (Windows x86_64)
+        working-directory: rust-core
+        run: |
+          cargo build --release --bin p2p-service
+          dir target\release\p2p-service.exe
+
+      - name: Upload Windows release binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: p2p-service-windows-x86_64
+          path: rust-core/target/release/p2p-service.exe

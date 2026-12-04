@@ -1,0 +1,253 @@
+//! Full 5-Closed-Loop End-to-End Integration Test for the Native Rust Core.
+//! Spins up real ephemeral TCP ports for Node R, Node A1, Node A2, and Node B in-process!
+
+use std::net::SocketAddr;
+
+use node_a_core::NodeASettings;
+use node_b_core::NodeBSettings;
+use node_r_core::{NodeRSettings, ACTIVE};
+use serde_json::{json, Value};
+
+async fn spawn_router(app: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    format!("http://127.0.0.1:{}", addr.port())
+}
+
+#[tokio::test]
+async fn test_rust_core_full_five_closed_loops() {
+    let dir = tempfile::tempdir().unwrap();
+    let r_db = dir.path().join("node_r.db").to_string_lossy().to_string();
+    let b_db = dir.path().join("node_b.db").to_string_lossy().to_string();
+    let a1_db = dir.path().join("node_a1.db").to_string_lossy().to_string();
+    let a2_db = dir.path().join("node_a2.db").to_string_lossy().to_string();
+
+    let mut r_set = NodeRSettings::from_env();
+    r_set.db_path = r_db.clone();
+    r_set.enforce_cidr = true; // 127.0.0.1 is in DEFAULT_CIDRS!
+    let r_url = spawn_router(node_r_core::create_router(r_set)).await;
+
+    let mut b_set = NodeBSettings::from_env();
+    b_set.db_path = b_db.clone();
+    b_set.default_relay_url = r_url.clone();
+    b_set.force_relay_url = true;
+    let b_url = spawn_router(node_b_core::create_router(b_set)).await;
+
+    let mut a1_set = NodeASettings::from_env();
+    a1_set.db_path = a1_db.clone();
+    a1_set.default_device_id = "T1001".to_string();
+    a1_set.default_name = "May".to_string();
+    a1_set.default_relay_url = r_url.clone();
+    a1_set.force_relay_url = true;
+    let a1_url = spawn_router(node_a_core::create_router(a1_set)).await;
+
+    let mut a2_set = NodeASettings::from_env();
+    a2_set.db_path = a2_db.clone();
+    a2_set.default_device_id = "T1002".to_string();
+    a2_set.default_name = "Lin".to_string();
+    a2_set.default_relay_url = r_url.clone();
+    a2_set.force_relay_url = true;
+    let a2_url = spawn_router(node_a_core::create_router(a2_set)).await;
+
+    let http = reqwest::Client::new();
+
+    // Verify Store QR Portal & Embedded UIs
+    let portal = http.get(format!("{r_url}/")).send().await.unwrap();
+    assert_eq!(portal.status(), 200);
+    assert!(portal.text().await.unwrap().contains("Rust Native Core"));
+
+    assert_eq!(http.get(format!("{a1_url}/")).send().await.unwrap().status(), 200);
+    assert_eq!(http.get(format!("{b_url}/")).send().await.unwrap().status(), 200);
+
+    // Phase 0: Bootstrap Boss on Node R
+    let b_state: Value = http.get(format!("{b_url}/api/node-b/state")).send().await.unwrap().json().await.unwrap();
+    let boss_pub = b_state["profile"]["verify_pub_key"].as_str().unwrap();
+    let boss_enc = b_state["profile"]["encrypt_pub_key"].as_str().unwrap();
+    node_r_core::register_device(&r_db, "BOSS_01", "BOSS", boss_pub, boss_enc, "Boss", ACTIVE).unwrap();
+
+    let health: Value = http.get(format!("{r_url}/api/v2/health")).send().await.unwrap().json().await.unwrap();
+    let boss_pairing = json!({
+        "boss_verify_pub_key": boss_pub,
+        "boss_encrypt_pub_key": boss_enc,
+        "relay_url": r_url,
+        "relay_verify_pub_key": health["relay_verify_pub_key"].as_str().unwrap(),
+    });
+    assert_eq!(
+        http.post(format!("{a1_url}/api/node-a/pairing/import-boss")).json(&boss_pairing).send().await.unwrap().status(),
+        200
+    );
+    assert_eq!(
+        http.post(format!("{a2_url}/api/node-a/pairing/import-boss")).json(&boss_pairing).send().await.unwrap().status(),
+        200
+    );
+
+    // Boss registers A1 & A2 via Node R /api/v2/admin/devices
+    for au in [&a1_url, &a2_url] {
+        let st: Value = http.get(format!("{au}/api/node-a/state")).send().await.unwrap().json().await.unwrap();
+        let p = &st["pairing"]["payload"];
+        let reg: Value = http
+            .post(format!("{b_url}/api/node-b/devices/register"))
+            .json(&json!({
+                "device_id": p["device_id"],
+                "display_name": p["display_name"],
+                "verify_pub_key": p["verify_pub_key"],
+                "encrypt_pub_key": p["encrypt_pub_key"],
+                "sync_to_relay": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reg["relay_synced"], true);
+    }
+
+    // Phase 1: Boss publishes Catalog v1 -> A1 syncs -> A1 records 2 services -> pushes
+    let cat_pub: Value = http.post(format!("{b_url}/api/node-b/catalog/publish")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(cat_pub["version"], 1);
+
+    let a1_s0: Value = http.post(format!("{a1_url}/api/node-a/sync")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(a1_s0["catalog_updated"], true);
+    assert_eq!(a1_s0["catalog_version"], 1);
+
+    let rec1: Value = http
+        .post(format!("{a1_url}/api/node-a/records"))
+        .json(&json!({
+            "service_id": "SVC-BODY-60",
+            "service_name": "Full Body (60m)",
+            "duration_minutes": 60,
+            "custom_price_cents": 12000,
+            "customer_confirmed": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rec1_id = rec1["record_id"].as_str().unwrap().to_string();
+
+    http.post(format!("{a1_url}/api/node-a/records"))
+        .json(&json!({
+            "service_id": "SVC-OIL-90",
+            "service_name": "Aroma Oil (90m)",
+            "duration_minutes": 90,
+            "custom_price_cents": 18000,
+            "customer_confirmed": false
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let up: Value = http.post(format!("{a1_url}/api/node-a/sync")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(up["uploaded"], 2);
+
+    // Phase 2: Boss fetches, decrypts, audits, persists, purges
+    let b_sync: Value = http.post(format!("{b_url}/api/node-b/sync")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(b_sync["fetched"], 2);
+    assert_eq!(b_sync["ingested"], 2);
+    assert_eq!(b_sync["purged"], 2);
+    assert_eq!(b_sync["rejected"], 0);
+
+    let b_st2: Value = http.get(format!("{b_url}/api/node-b/state")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(b_st2["summary"]["total_revenue_cents"], 30000);
+    assert_eq!(b_st2["summary"]["total_commission_due_cents"], 11400);
+    assert_eq!(b_st2["summary"]["total_alerts"], 0);
+
+    // A1 polls status -> acked
+    let poll: Value = http.post(format!("{a1_url}/api/node-a/sync")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(poll["acked_updates"], 2);
+
+    // Phase 3: Boss issues encrypted settlement receipt -> A2 gets 0, A1 decrypts & acks
+    let settle: Value = http
+        .post(format!("{b_url}/api/node-b/settlements"))
+        .json(&json!({
+            "device_id": "T1001",
+            "up_to_seq_no": 2,
+            "amount_received_cents": 10000,
+            "payment_method": "CASH",
+            "publish_to_relay": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(settle["published_to_relay"], true);
+    assert_eq!(settle["remaining_balance_cents"], 1400);
+
+    let a2_sync: Value = http.post(format!("{a2_url}/api/node-a/sync")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(a2_sync["receipts_synced"], 0);
+
+    let a1_rcpt: Value = http.post(format!("{a1_url}/api/node-a/sync")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(a1_rcpt["receipts_synced"], 1);
+
+    // Anti-cheat: Duplicate reversal + Over-reversal
+    for amt in [-12000, -5000] {
+        http.post(format!("{a1_url}/api/node-a/records"))
+            .json(&json!({
+                "record_type": "REVERSAL",
+                "reversal_target_id": rec1_id,
+                "service_id": "SVC-BODY-60",
+                "service_name": "[REVERSAL]",
+                "duration_minutes": 60,
+                "custom_price_cents": amt,
+                "note": "test"
+            }))
+            .send()
+            .await
+            .unwrap();
+    }
+    http.post(format!("{a1_url}/api/node-a/sync")).send().await.unwrap();
+    http.post(format!("{b_url}/api/node-b/sync")).send().await.unwrap();
+    let b_audit: Value = http.get(format!("{b_url}/api/node-b/state")).send().await.unwrap().json().await.unwrap();
+    assert!(b_audit["summary"]["audit_counts"]["DUPLICATE_REVERSAL"].as_i64().unwrap_or(0) >= 1);
+    assert!(b_audit["summary"]["audit_counts"]["OVER_REVERSAL"].as_i64().unwrap_or(0) >= 1);
+
+    // Immediate revocation of T1002
+    http.post(format!("{b_url}/api/node-b/devices/T1002/status"))
+        .json(&json!({"status": "REVOKED", "sync_to_relay": true}))
+        .send()
+        .await
+        .unwrap();
+    http.post(format!("{a2_url}/api/node-a/records"))
+        .json(&json!({"service_name": "Blocked", "duration_minutes": 30, "custom_price_cents": 5000}))
+        .send()
+        .await
+        .unwrap();
+    let a2_rev: Value = http.post(format!("{a2_url}/api/node-a/sync")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(a2_rev["uploaded"], 0);
+    assert!(!a2_rev["errors"].as_array().unwrap().is_empty());
+
+    // Phase 5: BIP-39 Disaster Recovery + Zero-Knowledge Backup Restore
+    let mn_json: Value = http.get(format!("{b_url}/api/node-b/recovery/mnemonic")).send().await.unwrap().json().await.unwrap();
+    let mnemonic = mn_json["mnemonic"].as_str().unwrap();
+    let backup_blob = http.post(format!("{b_url}/api/node-b/backup/export")).send().await.unwrap().text().await.unwrap();
+
+    let mut b2_set = NodeBSettings::from_env();
+    b2_set.db_path = dir.path().join("node_b_recovered.db").to_string_lossy().to_string();
+    let b2_url = spawn_router(node_b_core::create_router(b2_set)).await;
+
+    // Fails before importing mnemonic
+    assert_eq!(
+        http.post(format!("{b2_url}/api/node-b/backup/restore")).json(&json!({"backup_blob": backup_blob})).send().await.unwrap().status(),
+        400
+    );
+    // Succeeds after importing 24-word mnemonic
+    let rec: Value = http.post(format!("{b2_url}/api/node-b/recovery/import-mnemonic")).json(&json!({"mnemonic": mnemonic})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(rec["verify_pub_key"], boss_pub);
+
+    let ok_res: Value = http.post(format!("{b2_url}/api/node-b/backup/restore")).json(&json!({"backup_blob": backup_blob})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(ok_res["restored_ledger"], 4);
+    assert_eq!(ok_res["restored_settlements"], 1);
+}

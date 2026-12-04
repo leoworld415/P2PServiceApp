@@ -12,6 +12,8 @@
 
 ---
 
+> **⚡ Rust 原生輕量核心分支（`feat/rust-core`）**：本分支新增純 Rust 單一執行檔核心（[`rust-core/`](rust-core/README.md)），將 Node R / Node A / Node B 整合為一個極低資源行程（全開僅 ~10–18 MB RAM、預設 2 worker threads、SQLite 2 MB 快取上限、內嵌網頁 UI、免裝 Python），專為店內老舊筆電設計並與 Python 版 100% 相容。
+
 ## 五大閉環現況（SSD v2.1 全數落地）
 
 本專案依 [`docs/SSD_v2.1.md`](docs/SSD_v2.1.md) 完成全部五個閉環，並附完整自動化驗證：

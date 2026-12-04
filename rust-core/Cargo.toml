@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/p2p-crypto",
+    "crates/node-r-core",
+    "crates/node-a-core",
+    "crates/node-b-core",
+    "crates/p2p-service",
+]
+
+[workspace.package]
+version = "2.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
