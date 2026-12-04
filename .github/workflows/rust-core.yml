@@ -18,7 +18,14 @@ jobs:
 
       - name: Run Rust workspace tests (crypto, node-r, full 5-closed-loop)
         working-directory: rust-core
-        run: cargo test --workspace -- --nocapture
+        run: |
+          set -o pipefail
+          if ! cargo test --workspace -- --nocapture 2>&1 | tee /tmp/cargo.log; then
+            grep -E "^(error|  -->|test .* FAILED)" /tmp/cargo.log | head -n 30 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
 
       - name: Build optimized release binary (Linux x86_64)
         working-directory: rust-core
