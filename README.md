@@ -12,6 +12,8 @@
 
 ---
 
+> **📱 舊 Android 手機變身 Node R 掃碼配對站（`feat/android-node-r` 分支）**：把抽屜裡的舊 Android 7.0+ 手機插上電、安裝 **`P2PServiceApp-NodeR-Android.apk`**，螢幕立刻變身門市 QR 配對立牌 — **老闆與技師各掃一次手機上的 QR Code 就完成零信任配對！** 詳見 [`android-node-r/README.md`](android-node-r/README.md)。
+>
 > **⚡ v2.2.0 正式內建 Rust 原生輕量核心（[`rust-core/`](rust-core/README.md)）+ 老闆密碼保護（Boss PIN）**：單一 ~2.7 MB 原生執行檔同時運行 Node R / Node A / Node B（全開僅 **~10–18 MB RAM**、免裝 Python、老舊 2 GB 筆電輕鬆跑 24/7），並與 Python 版 100% 協定與資料庫相容！
 
 ## 五大閉環現況（SSD v2.1 全數落地）

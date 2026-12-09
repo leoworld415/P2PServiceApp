@@ -694,6 +694,14 @@ struct SetPinReq {
     current_pin: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ClaimRelayPairingReq {
+    qr_json: Option<String>,
+    relay_url: Option<String>,
+    pair_token: Option<String>,
+    relay_verify_pub_key: Option<String>,
+}
+
 async fn auth_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let stored = stored_pin_hash(&state.settings.db_path);
     let pin_enabled = !stored.is_empty();
@@ -1025,6 +1033,103 @@ async fn update_config(
     Json(json!({ "status": "success" })).into_response()
 }
 
+async fn boss_claim_relay_pairing(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ClaimRelayPairingReq>,
+) -> Response {
+    let mut relay_url = req.relay_url.unwrap_or_default().trim().trim_end_matches('/').to_string();
+    let mut pair_token = req.pair_token.unwrap_or_default().trim().to_string();
+    let mut qr_relay_pub = req.relay_verify_pub_key.unwrap_or_default().trim().to_ascii_lowercase();
+
+    if let Some(ref raw) = req.qr_json {
+        let parsed: Value = match serde_json::from_str(raw) {
+            Ok(v) if v.is_object() => v,
+            _ => return json_err(StatusCode::BAD_REQUEST, "Invalid pairing QR JSON"),
+        };
+        if let Some(r) = parsed["role"].as_str() {
+            if !r.eq_ignore_ascii_case("BOSS") {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "This QR is for Therapist, please scan the Boss QR",
+                );
+            }
+        }
+        if let Some(u) = parsed["relay_url"].as_str() {
+            relay_url = u.trim().trim_end_matches('/').to_string();
+        }
+        if let Some(t) = parsed["pair_token"].as_str() {
+            pair_token = t.trim().to_string();
+        }
+        if let Some(rp) = parsed["relay_verify_pub_key"].as_str() {
+            qr_relay_pub = rp.trim().to_ascii_lowercase();
+        }
+    }
+
+    if relay_url.is_empty() || pair_token.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "relay_url and pair_token are required");
+    }
+
+    let (boss_id, shop_name, v_pub, e_pub) = {
+        let conn = match open_conn(&state.settings.db_path) {
+            Ok(c) => c,
+            Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+        (
+            get_cfg(&conn, "boss_device_id", "BOSS_01"),
+            get_cfg(&conn, "shop_name", ""),
+            get_cfg(&conn, "verify_pub_hex", ""),
+            get_cfg(&conn, "encrypt_pub_hex", ""),
+        )
+    };
+
+    let resp = match state
+        .http
+        .post(format!("{relay_url}/api/v2/pairing/claim"))
+        .json(&json!({
+            "pair_token": pair_token,
+            "device_id": boss_id,
+            "display_name": shop_name,
+            "verify_pub_key": v_pub,
+            "encrypt_pub_key": e_pub,
+        }))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return json_err(StatusCode::BAD_GATEWAY, format!("Cannot reach Node R: {e}")),
+    };
+
+    let status = resp.status();
+    if !status.is_success() {
+        let txt = resp.text().await.unwrap_or_default();
+        return json_err(
+            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_REQUEST),
+            format!("Node R rejected pairing: {txt}"),
+        );
+    }
+    let data: Value = resp.json().await.unwrap_or_default();
+    let relay_pub = data["relay_verify_pub_key"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or(qr_relay_pub);
+
+    if let Ok(conn) = open_conn(&state.settings.db_path) {
+        let _ = set_cfg(&conn, "relay_url", &relay_url);
+        if !relay_pub.is_empty() {
+            let _ = set_cfg(&conn, "relay_verify_pub_key", &relay_pub);
+        }
+    }
+
+    Json(json!({
+        "status": "success",
+        "relay_url": relay_url,
+        "boss_device_id": boss_id,
+        "relay_verify_pub_key": relay_pub,
+    }))
+    .into_response()
+}
+
 async fn register_therapist(
     State(state): State<Arc<AppState>>,
     Json(req): Json<RegisterTherapistReq>,
@@ -1198,6 +1303,47 @@ async fn sync_from_relay(State(state): State<Arc<AppState>>) -> Response {
                 pinned_relay_pub = live_pub.to_string();
             } else if pinned_relay_pub != live_pub {
                 warnings.push("Node R relay_verify_pub_key changed!".into());
+            }
+        }
+    }
+
+    // 1b. Auto-sync any QR-paired therapists registered on Node R
+    if let Ok(d_resp) = signed_relay_request(
+        &state.http,
+        db,
+        reqwest::Method::GET,
+        "/api/v2/admin/devices",
+        "",
+        vec![],
+    )
+    .await
+    {
+        if d_resp.status().is_success() {
+            if let Ok(dv) = d_resp.json::<Value>().await {
+                if let (Some(devs), Ok(conn)) = (dv["devices"].as_array(), open_conn(db)) {
+                    for dev in devs {
+                        let role = dev["role"].as_str().unwrap_or("");
+                        let did = dev["device_id"].as_str().unwrap_or("");
+                        let vp = dev["verify_pub_key"].as_str().unwrap_or("");
+                        let ep = dev["encrypt_pub_key"].as_str().unwrap_or("");
+                        let dn = dev["display_name"].as_str().unwrap_or("");
+                        let st = dev["status"].as_str().unwrap_or("ACTIVE");
+                        if role.eq_ignore_ascii_case("THERAPIST") && is_safe_id(did) && vp.len() == 64 {
+                            let name_val = if dn.is_empty() { did } else { dn };
+                            let _ = conn.execute(
+                                "INSERT INTO therapist_chain_state (device_id, therapist_name, verify_pub_key, encrypt_pub_key, status)
+                                 VALUES (?1,?2,?3,?4,?5)
+                                 ON CONFLICT(device_id) DO UPDATE SET
+                                    therapist_name = CASE WHEN excluded.therapist_name != '' THEN excluded.therapist_name ELSE therapist_chain_state.therapist_name END,
+                                    verify_pub_key = excluded.verify_pub_key,
+                                    encrypt_pub_key = CASE WHEN excluded.encrypt_pub_key != '' THEN excluded.encrypt_pub_key ELSE therapist_chain_state.encrypt_pub_key END,
+                                    status = excluded.status,
+                                    updated_at = CURRENT_TIMESTAMP",
+                                params![did, name_val, vp.to_ascii_lowercase(), ep.to_ascii_lowercase(), st.to_ascii_uppercase()],
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -2120,6 +2266,7 @@ pub fn create_router(settings: NodeBSettings) -> Router {
         .route("/api/node-b/auth/set-pin", post(auth_set_pin))
         .route("/api/node-b/state", get(get_state))
         .route("/api/node-b/config", post(update_config))
+        .route("/api/node-b/pairing/claim-relay", post(boss_claim_relay_pairing))
         .route("/api/node-b/devices/register", post(register_therapist))
         .route("/api/node-b/devices/:device_id/status", post(set_device_status))
         .route("/api/node-b/sync", post(sync_from_relay))

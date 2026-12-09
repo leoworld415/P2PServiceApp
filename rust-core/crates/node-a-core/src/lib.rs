@@ -330,6 +330,16 @@ struct ImportBossPairingReq {
 }
 
 #[derive(Deserialize)]
+struct ClaimRelayPairingReq {
+    qr_json: Option<String>,
+    relay_url: Option<String>,
+    pair_token: Option<String>,
+    relay_verify_pub_key: Option<String>,
+    boss_verify_pub_key: Option<String>,
+    boss_encrypt_pub_key: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct CreateRecordReq {
     #[serde(default = "default_service_type")]
     record_type: String,
@@ -585,6 +595,128 @@ async fn import_boss_pairing(
         }
     }
     Json(json!({ "status": "success" })).into_response()
+}
+
+async fn claim_relay_pairing(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ClaimRelayPairingReq>,
+) -> Response {
+    let mut relay_url = req.relay_url.unwrap_or_default().trim().trim_end_matches('/').to_string();
+    let mut pair_token = req.pair_token.unwrap_or_default().trim().to_string();
+    let mut qr_relay_pub = req.relay_verify_pub_key.unwrap_or_default().trim().to_ascii_lowercase();
+    let mut qr_boss_vp = req.boss_verify_pub_key.unwrap_or_default().trim().to_ascii_lowercase();
+    let mut qr_boss_ep = req.boss_encrypt_pub_key.unwrap_or_default().trim().to_ascii_lowercase();
+
+    if let Some(ref raw) = req.qr_json {
+        let parsed: Value = match serde_json::from_str(raw) {
+            Ok(v) if v.is_object() => v,
+            _ => return json_err(StatusCode::BAD_REQUEST, "Invalid pairing QR JSON"),
+        };
+        if let Some(r) = parsed["role"].as_str() {
+            if !r.eq_ignore_ascii_case("THERAPIST") {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "This QR is for Boss, please scan the Therapist QR",
+                );
+            }
+        }
+        if let Some(u) = parsed["relay_url"].as_str() {
+            relay_url = u.trim().trim_end_matches('/').to_string();
+        }
+        if let Some(t) = parsed["pair_token"].as_str() {
+            pair_token = t.trim().to_string();
+        }
+        if let Some(rp) = parsed["relay_verify_pub_key"].as_str() {
+            qr_relay_pub = rp.trim().to_ascii_lowercase();
+        }
+        if let Some(bv) = parsed["boss_verify_pub_key"].as_str() {
+            qr_boss_vp = bv.trim().to_ascii_lowercase();
+        }
+        if let Some(be) = parsed["boss_encrypt_pub_key"].as_str() {
+            qr_boss_ep = be.trim().to_ascii_lowercase();
+        }
+    }
+
+    if relay_url.is_empty() || pair_token.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "relay_url and pair_token are required");
+    }
+
+    let (dev_id, t_name, v_pub, e_pub) = {
+        let conn = match open_conn(&state.settings.db_path) {
+            Ok(c) => c,
+            Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+        (
+            get_cfg(&conn, "device_id", ""),
+            get_cfg(&conn, "therapist_name", ""),
+            get_cfg(&conn, "verify_pub_hex", ""),
+            get_cfg(&conn, "encrypt_pub_hex", ""),
+        )
+    };
+
+    let resp = match state
+        .http
+        .post(format!("{relay_url}/api/v2/pairing/claim"))
+        .json(&json!({
+            "pair_token": pair_token,
+            "device_id": dev_id,
+            "display_name": t_name,
+            "verify_pub_key": v_pub,
+            "encrypt_pub_key": e_pub,
+        }))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return json_err(StatusCode::BAD_GATEWAY, format!("Cannot reach Node R: {e}")),
+    };
+
+    let status = resp.status();
+    if !status.is_success() {
+        let txt = resp.text().await.unwrap_or_default();
+        return json_err(
+            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_REQUEST),
+            format!("Node R rejected pairing: {txt}"),
+        );
+    }
+    let data: Value = resp.json().await.unwrap_or_default();
+    let relay_pub = data["relay_verify_pub_key"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or(qr_relay_pub);
+    let boss_vp = data["boss_verify_pub_key"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or(qr_boss_vp);
+    let boss_ep = data["boss_encrypt_pub_key"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or(qr_boss_ep);
+
+    if let Ok(conn) = open_conn(&state.settings.db_path) {
+        let _ = set_cfg(&conn, "relay_url", &relay_url);
+        if !relay_pub.is_empty() {
+            let _ = set_cfg(&conn, "relay_verify_pub_key", &relay_pub);
+        }
+        if boss_vp.len() == 64 {
+            let _ = set_cfg(&conn, "boss_verify_pub_key", &boss_vp);
+        }
+        if boss_ep.len() == 64 {
+            let _ = set_cfg(&conn, "boss_encrypt_pub_key", &boss_ep);
+        }
+    }
+
+    Json(json!({
+        "status": "success",
+        "relay_url": relay_url,
+        "device_id": dev_id,
+        "boss_paired": boss_vp.len() == 64 && boss_ep.len() == 64,
+        "shop_name": data["shop_name"].as_str().unwrap_or(""),
+    }))
+    .into_response()
 }
 
 async fn create_record(
@@ -1097,6 +1229,7 @@ pub fn create_router(settings: NodeASettings) -> Router {
         .route("/api/node-a/state", get(get_state))
         .route("/api/node-a/config/profile", post(update_profile))
         .route("/api/node-a/pairing/import-boss", post(import_boss_pairing))
+        .route("/api/node-a/pairing/claim-relay", post(claim_relay_pairing))
         .route("/api/node-a/records", post(create_record))
         .route("/api/node-a/health-relay", get(probe_relay))
         .route("/api/node-a/sync", post(sync_with_relay))

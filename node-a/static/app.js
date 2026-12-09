@@ -588,6 +588,78 @@ document.getElementById("importBossBtn").addEventListener("click", async () => {
   }
 });
 
+// One-Scan Android Node R QR Pairing (Camera + Paste)
+let qrScanStream = null;
+let qrScanTimer = null;
+
+function stopRelayQrScanner() {
+  if (qrScanTimer) { clearInterval(qrScanTimer); qrScanTimer = null; }
+  if (qrScanStream) {
+    qrScanStream.getTracks().forEach((tr) => tr.stop());
+    qrScanStream = null;
+  }
+  const vid = document.getElementById("relayQrVideo");
+  const stopBtn = document.getElementById("stopScanRelayBtn");
+  if (vid) vid.classList.add("hidden");
+  if (stopBtn) stopBtn.classList.add("hidden");
+}
+
+async function submitRelayPairClaim(rawJson) {
+  const txt = (rawJson || document.getElementById("relayPairInput").value || "").trim();
+  if (!txt) return;
+  try {
+    const res = await api("/api/node-a/pairing/claim-relay", {
+      method: "POST",
+      body: JSON.stringify({ qr_json: txt }),
+    });
+    document.getElementById("relayPairInput").value = "";
+    stopRelayQrScanner();
+    showToast(
+      res.boss_paired
+        ? `✅ 掃碼配對成功！已連線 ${res.relay_url} 並自動鎖定老闆公鑰`
+        : `✅ 已加入 Node R 白名單（${res.relay_url}）`
+    );
+    await loadState();
+  } catch (err) {
+    showToast(`配對失敗：${err.message}`, true);
+  }
+}
+
+document.getElementById("claimRelayPairBtn")?.addEventListener("click", () => submitRelayPairClaim());
+document.getElementById("stopScanRelayBtn")?.addEventListener("click", stopRelayQrScanner);
+document.getElementById("scanRelayQrBtn")?.addEventListener("click", async () => {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showToast("此瀏覽器環境無法啟用相機（請改用 HTTPS/localhost 或貼上配對碼）", true);
+    return;
+  }
+  if (typeof window.BarcodeDetector === "undefined") {
+    showToast("此瀏覽器不支援內建 BarcodeDetector，請用手機相機掃描後複製貼上配對碼", true);
+    return;
+  }
+  try {
+    const detector = new window.BarcodeDetector({ formats: ["qr_code"] });
+    const vid = document.getElementById("relayQrVideo");
+    qrScanStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+    vid.srcObject = qrScanStream;
+    vid.classList.remove("hidden");
+    document.getElementById("stopScanRelayBtn").classList.remove("hidden");
+    await vid.play();
+    qrScanTimer = setInterval(async () => {
+      try {
+        const codes = await detector.detect(vid);
+        if (codes && codes.length > 0 && codes[0].rawValue) {
+          document.getElementById("relayPairInput").value = codes[0].rawValue;
+          stopRelayQrScanner();
+          await submitRelayPairClaim(codes[0].rawValue);
+        }
+      } catch (_) {}
+    }, 350);
+  } catch (err) {
+    stopRelayQrScanner();
+    showToast(`無法啟動相機：${err.message}`, true);
+  }
+});
+
 document.addEventListener("click", (e) => {
   const btn = e.target.closest("[data-action]");
   if (!btn) return;

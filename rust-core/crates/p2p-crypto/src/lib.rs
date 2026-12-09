@@ -718,6 +718,12 @@ pub fn is_safe_id(s: &str) -> bool {
 // Offline SVG QR Code Helper
 // ---------------------------------------------------------------------------
 
+pub fn generate_pairing_token() -> String {
+    let mut buf = [0u8; 16];
+    OsRng.fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
 pub fn make_qr_svg(data: &str) -> String {
     match QrCode::with_error_correction_level(data.as_bytes(), EcLevel::M) {
         Ok(code) => code

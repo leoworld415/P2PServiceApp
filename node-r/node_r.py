@@ -48,6 +48,8 @@ import ipaddress
 import json
 import logging
 import os
+import re
+import secrets
 import shutil
 import socket
 import sqlite3
@@ -344,6 +346,17 @@ def init_db(settings: Settings) -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pairing_tokens (
+                token TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                used_at INTEGER,
+                claimed_by TEXT
+            )
+            """
+        )
 
 
 def _validate_ed25519_pub_hex(pubkey_hex: str) -> str:
@@ -501,6 +514,19 @@ class AdminDeviceRequest(BaseModel):
     encrypt_pub_key: str = Field(default="")
     display_name: str = Field(default="")
     status: str = Field(default=ACTIVE)
+
+
+class MintPairTokenRequest(BaseModel):
+    role: str
+    ttl_sec: int = Field(default=300, ge=60, le=1800)
+
+
+class ClaimPairTokenRequest(BaseModel):
+    pair_token: str = Field(..., min_length=16, max_length=128)
+    device_id: str = Field(..., min_length=1, max_length=64)
+    display_name: str = Field(default="", max_length=128)
+    verify_pub_key: str = Field(..., min_length=64, max_length=64)
+    encrypt_pub_key: str = Field(default="", max_length=64)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -1242,6 +1268,230 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "display_name": display_name,
                 "status": status_norm,
             },
+        }
+
+    # ------------------------------------------------------------------
+    # Android Node R Zero-Trust One-Scan QR Pairing Protocol
+    # ------------------------------------------------------------------
+    _safe_id_re = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+    def _is_loopback_request(request: Request) -> bool:
+        host = request.client.host if request.client else ""
+        if host in {"127.0.0.1", "::1", "testclient"}:
+            return True
+        if host.startswith("::ffff:127."):
+            return True
+        return False
+
+    def _active_boss_pubkeys(conn: sqlite3.Connection) -> dict[str, str] | None:
+        row = conn.execute(
+            """
+            SELECT device_id, display_name, verify_pub_key, encrypt_pub_key
+            FROM device_registry
+            WHERE role = 'BOSS' AND status = 'ACTIVE'
+            ORDER BY updated_at DESC
+            LIMIT 1
+            """
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def _get_or_mint_token(
+        conn: sqlite3.Connection, role: str, ttl_sec: int = 300, force_new: bool = False
+    ) -> tuple[str, int]:
+        now = int(time.time())
+        conn.execute(
+            "DELETE FROM pairing_tokens WHERE expires_at < ? OR (used_at IS NOT NULL AND used_at < ?)",
+            (now - 3600, now - 3600),
+        )
+        if not force_new:
+            row = conn.execute(
+                """
+                SELECT token, expires_at FROM pairing_tokens
+                WHERE role = ? AND used_at IS NULL AND expires_at > ?
+                ORDER BY expires_at DESC LIMIT 1
+                """,
+                (role, now + 30),
+            ).fetchone()
+            if row is not None:
+                return row["token"], int(row["expires_at"])
+        else:
+            conn.execute(
+                "DELETE FROM pairing_tokens WHERE role = ? AND used_at IS NULL",
+                (role,),
+            )
+        token = secrets.token_hex(16)
+        expires_at = now + max(60, min(1800, ttl_sec))
+        conn.execute(
+            "INSERT INTO pairing_tokens (token, role, expires_at) VALUES (?, ?, ?)",
+            (token, role, expires_at),
+        )
+        return token, expires_at
+
+    def _build_qr_bundle(
+        role: str,
+        relay_url: str,
+        relay_pub: str,
+        token: str,
+        expires_at: int,
+        boss: dict[str, str] | None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "type": "P2PServiceApp-Relay-Pair-v2.1",
+            "role": role,
+            "relay_url": relay_url,
+            "relay_verify_pub_key": relay_pub,
+            "pair_token": token,
+        }
+        if role == "THERAPIST" and boss is not None:
+            payload["boss_device_id"] = boss["device_id"]
+            payload["shop_name"] = boss["display_name"]
+            payload["boss_verify_pub_key"] = boss["verify_pub_key"]
+            payload["boss_encrypt_pub_key"] = boss["encrypt_pub_key"]
+        payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        return {
+            "role": role,
+            "token": token,
+            "expires_at": expires_at,
+            "remaining_sec": max(0, expires_at - int(time.time())),
+            "payload_json": payload_json,
+            "qr_svg": _qr_svg(payload_json),
+        }
+
+    @app.get("/api/v2/pairing/kiosk-state")
+    def pairing_kiosk_state(request: Request) -> dict[str, Any]:
+        if not _is_loopback_request(request):
+            raise HTTPException(
+                status_code=403,
+                detail="Kiosk state can only be read locally on the Node R device",
+            )
+        current: Settings = request.app.state.settings
+        host_ip = _detect_portal_host(request)
+        scheme = request.url.scheme or "http"
+        relay_port = request.url.port or current.port
+        relay_url = f"{scheme}://{host_ip}:{relay_port}"
+        node_a_url = f"http://{host_ip}:{_env_int('NODE_A_PORT', 8001)}"
+        node_b_url = f"http://{host_ip}:{_env_int('NODE_B_PORT', 8002)}"
+
+        with connect(current.db_path) as conn:
+            _, relay_pub = _ensure_relay_identity(conn)
+            boss = _active_boss_pubkeys(conn)
+            b_tok, b_exp = _get_or_mint_token(conn, "BOSS", 300, False)
+            t_tok, t_exp = _get_or_mint_token(conn, "THERAPIST", 300, False)
+            devs = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT device_id, role, display_name, status, updated_at
+                    FROM device_registry ORDER BY role ASC, updated_at DESC
+                    """
+                ).fetchall()
+            ]
+
+        return {
+            "status": "ok",
+            "lan_ip": host_ip,
+            "relay_url": relay_url,
+            "relay_verify_pub_key": relay_pub,
+            "boss_paired": boss is not None,
+            "boss_info": (
+                {"device_id": boss["device_id"], "display_name": boss["display_name"]}
+                if boss
+                else None
+            ),
+            "devices": devs,
+            "boss_qr": _build_qr_bundle("BOSS", relay_url, relay_pub, b_tok, b_exp, boss),
+            "therapist_qr": _build_qr_bundle("THERAPIST", relay_url, relay_pub, t_tok, t_exp, boss),
+            "web_portal": {
+                "node_a_url": node_a_url,
+                "node_a_qr_svg": _qr_svg(node_a_url),
+                "node_b_url": node_b_url,
+                "node_b_qr_svg": _qr_svg(node_b_url),
+            },
+        }
+
+    @app.post("/api/v2/pairing/tokens")
+    def mint_pairing_token_py(req: MintPairTokenRequest, request: Request) -> dict[str, Any]:
+        if not _is_loopback_request(request):
+            raise HTTPException(
+                status_code=403,
+                detail="Pairing tokens can only be minted locally on the Node R device",
+            )
+        role_up = req.role.strip().upper()
+        if role_up not in ROLES:
+            raise HTTPException(status_code=400, detail="role must be BOSS or THERAPIST")
+        current: Settings = request.app.state.settings
+        host_ip = _detect_portal_host(request)
+        scheme = request.url.scheme or "http"
+        relay_port = request.url.port or current.port
+        relay_url = f"{scheme}://{host_ip}:{relay_port}"
+        with connect(current.db_path) as conn:
+            _, relay_pub = _ensure_relay_identity(conn)
+            boss = _active_boss_pubkeys(conn)
+            tok, exp = _get_or_mint_token(conn, role_up, req.ttl_sec, True)
+        return {
+            "status": "success",
+            "qr": _build_qr_bundle(role_up, relay_url, relay_pub, tok, exp, boss),
+        }
+
+    @app.post("/api/v2/pairing/claim")
+    def claim_pairing_token_py(req: ClaimPairTokenRequest, request: Request) -> dict[str, Any]:
+        dev_id = req.device_id.strip()
+        if not _safe_id_re.match(dev_id):
+            raise HTTPException(status_code=400, detail="invalid device_id")
+        try:
+            v_hex = _validate_ed25519_pub_hex(req.verify_pub_key)
+            e_hex = _validate_x25519_pub_hex(req.encrypt_pub_key)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        current: Settings = request.app.state.settings
+        now = int(time.time())
+        with connect(current.db_path) as conn:
+            _, relay_pub = _ensure_relay_identity(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT role, expires_at, used_at FROM pairing_tokens WHERE token = ?",
+                (req.pair_token.strip(),),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(status_code=401, detail="pairing token not found")
+            if row["used_at"] is not None:
+                raise HTTPException(status_code=409, detail="pairing token already used")
+            if int(row["expires_at"]) < now:
+                raise HTTPException(status_code=401, detail="pairing token expired")
+
+            role = row["role"]
+            conn.execute(
+                """
+                INSERT INTO device_registry (
+                    device_id, role, verify_pub_key, encrypt_pub_key, display_name, status, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, 'ACTIVE', CURRENT_TIMESTAMP)
+                ON CONFLICT(device_id) DO UPDATE SET
+                    role = excluded.role,
+                    verify_pub_key = excluded.verify_pub_key,
+                    encrypt_pub_key = excluded.encrypt_pub_key,
+                    display_name = excluded.display_name,
+                    status = 'ACTIVE',
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (dev_id, role, v_hex, e_hex, req.display_name.strip()),
+            )
+            conn.execute(
+                "UPDATE pairing_tokens SET used_at = ?, claimed_by = ? WHERE token = ?",
+                (now, dev_id, req.pair_token.strip()),
+            )
+            boss = _active_boss_pubkeys(conn)
+
+        return {
+            "status": "success",
+            "role": role,
+            "device_id": dev_id,
+            "relay_verify_pub_key": relay_pub,
+            "boss_device_id": boss["device_id"] if boss else "",
+            "shop_name": boss["display_name"] if boss else "",
+            "boss_verify_pub_key": boss["verify_pub_key"] if boss else "",
+            "boss_encrypt_pub_key": boss["encrypt_pub_key"] if boss else "",
         }
 
     return app

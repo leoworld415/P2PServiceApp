@@ -337,3 +337,145 @@ async fn test_rust_boss_pin_auth_and_hardening() {
         .unwrap();
     assert_eq!(bad_a.status(), 400);
 }
+
+#[tokio::test]
+async fn test_rust_android_node_r_one_scan_qr_pairing_closed_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let r_db = dir.path().join("android_r.db").to_string_lossy().to_string();
+    let b_db = dir.path().join("boss_qr.db").to_string_lossy().to_string();
+    let a_db = dir.path().join("therapist_qr.db").to_string_lossy().to_string();
+
+    let mut r_set = NodeRSettings::from_env();
+    r_set.db_path = r_db;
+    r_set.enforce_cidr = false;
+    r_set.min_free_bytes = 0;
+
+    // Bind Node R on ephemeral localhost port and set matching port/lan_ip for QR URLs
+    let r_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r_addr = r_listener.local_addr().unwrap();
+    r_set.port = r_addr.port();
+    r_set.lan_ip_override = Some("127.0.0.1".to_string());
+    let r_router = node_r_core::create_router(r_set);
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            r_listener,
+            r_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+    let r_url = format!("http://127.0.0.1:{}", r_addr.port());
+
+    let mut b_set = NodeBSettings::from_env();
+    b_set.db_path = b_db;
+    let b_url = spawn_router(node_b_core::create_router(b_set)).await;
+
+    let mut a_set = NodeASettings::from_env();
+    a_set.db_path = a_db;
+    a_set.default_device_id = "T2001".to_string();
+    a_set.default_name = "Therapist Jen".to_string();
+    let a_url = spawn_router(node_a_core::create_router(a_set)).await;
+
+    let http = reqwest::Client::new();
+
+    // 1. Android Kiosk screen renders Boss QR
+    let k1: Value = http
+        .get(format!("{r_url}/api/v2/pairing/kiosk-state"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(k1["boss_paired"], false);
+    let boss_qr_json = k1["boss_qr"]["payload_json"].as_str().unwrap().to_string();
+
+    // 2. Boss scans Boss QR -> paired in 1 call
+    let b_claim = http
+        .post(format!("{b_url}/api/node-b/pairing/claim-relay"))
+        .json(&json!({ "qr_json": boss_qr_json }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(b_claim.status(), 200);
+
+    // Replaying same token fails with 409
+    let b_replay = http
+        .post(format!("{b_url}/api/node-b/pairing/claim-relay"))
+        .json(&json!({ "qr_json": boss_qr_json }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(b_replay.status(), 409);
+
+    // 3. Kiosk refreshes -> boss_paired = true, Therapist QR embeds Boss public keys
+    let k2: Value = http
+        .get(format!("{r_url}/api/v2/pairing/kiosk-state"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(k2["boss_paired"], true);
+    let th_qr_json = k2["therapist_qr"]["payload_json"].as_str().unwrap().to_string();
+
+    // 4. Therapist scans Therapist QR -> paired with Node R + Boss in 1 call
+    let a_claim: Value = http
+        .post(format!("{a_url}/api/node-a/pairing/claim-relay"))
+        .json(&json!({ "qr_json": th_qr_json }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(a_claim["boss_paired"], true);
+
+    // 5. Therapist creates service record & uploads encrypted envelope
+    let rec = http
+        .post(format!("{a_url}/api/node-a/records"))
+        .json(&json!({
+            "service_id": "SVC-BODY-60",
+            "service_name": "Full Body (60m)",
+            "duration_minutes": 60,
+            "custom_price_cents": 12000,
+            "customer_confirmed": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rec.status(), 200);
+
+    let a_up: Value = http
+        .post(format!("{a_url}/api/node-a/sync"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(a_up["uploaded"], 1);
+
+    // 6. Boss hits Sync -> auto-imports QR-paired therapist and decrypts/audits/purges!
+    let b_sync: Value = http
+        .post(format!("{b_url}/api/node-b/sync"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(b_sync["ingested"], 1);
+    assert_eq!(b_sync["purged"], 1);
+    assert_eq!(b_sync["rejected"], 0);
+
+    let b_st: Value = http
+        .get(format!("{b_url}/api/node-b/state"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(b_st["summary"]["total_revenue_cents"], 12000);
+}

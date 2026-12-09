@@ -186,6 +186,18 @@
           </div>
 
           <div class="card">
+            <h2>📷 掃描舊 Android 手機 (Node R) 技師 QR 一鍵配對</h2>
+            <p class="hint-text">直接對準櫃檯舊 Android 手機上的「技師配對 QR」，一掃即可自動加入中繼白名單並鎖定老闆公鑰！</p>
+            <div class="btn-row" style="margin-bottom:8px;">
+              <button type="button" id="scanRelayQrBtn" class="btn btn-primary btn-sm">📷 開啟相機掃碼配對</button>
+              <button type="button" id="stopScanRelayBtn" class="btn btn-ghost btn-sm hidden">關閉相機</button>
+            </div>
+            <video id="relayQrVideo" class="hidden" playsinline style="width:100%;max-height:240px;border-radius:10px;background:#000;margin-bottom:8px;"></video>
+            <textarea id="relayPairInput" rows="3" class="mono-textarea" placeholder='掃碼自動填入，或貼上 Node R 技師配對碼 JSON...'></textarea>
+            <button type="button" id="claimRelayPairBtn" class="btn btn-primary btn-sm" style="margin-top:6px;">✅ 立即完成掃碼配對</button>
+
+            <hr class="divider" />
+
             <h2 data-i18n="myPairingTitle">1. 技師配對碼（交給老闆端登記）</h2>
             <p class="hint-text" data-i18n="myPairingDesc">僅包含公鑰，私鑰永遠留在本機 SQLite。</p>
             <div id="myQrContainer" class="qr-box"></div>
