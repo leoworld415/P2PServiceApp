@@ -1,0 +1,17 @@
+[package]
+name = "node-b-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axum = "0.7"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+p2p-crypto = { path = "../p2p-crypto" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+tracing = "0.1"
+uuid = { version = "1.11", features = ["v4"] }

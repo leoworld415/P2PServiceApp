@@ -3,14 +3,16 @@
 > **Zero-Trust Closed-Loop Edge-Relay Service Management System (`SSD v2.1`)**  
 > 離線優先、零雲端成本的單店回佣與帳務系統：以店內電腦 **Node R** 作為盲遞中繼，串聯 **Node A（技師端網站）** 與 **Node B（老闆總控台）**，完成端到端加密記帳、雜湊鏈防弊稽核、個人加密結算對帳、即時裝置撤銷與零知識災難復原。
 
-[![Release](https://img.shields.io/badge/release-v2.1.0-0f766e?style=flat-square)](https://github.com/leoworld415/P2PServiceApp/releases/tag/v2.1.0)
+[![Release](https://img.shields.io/badge/release-v2.2.0-0f766e?style=flat-square)](https://github.com/leoworld415/P2PServiceApp/releases/tag/v2.2.0)
 [![Spec](https://img.shields.io/badge/spec-SSD%20v2.1-1e40af?style=flat-square)](docs/SSD_v2.1.md)
+[![Rust Core](https://img.shields.io/badge/Rust%20Core-~15%20MB%20RAM-ea580c?style=flat-square)](rust-core/README.md)
 [![Install Guide](https://img.shields.io/badge/docs-Installation%20Guide-0284c7?style=flat-square)](docs/INSTALLATION.md)
-[![Python](https://img.shields.io/badge/python-3.10%2B-3776ab?style=flat-square)](#installation-guide新手-3-步驟安裝--完全免打指令)
 [![UI](https://img.shields.io/badge/UI-%E7%B9%81%E9%AB%94%E4%B8%AD%E6%96%87%20%2F%20English-059669?style=flat-square)](#三端介面與核心能力)
-[![Tests](https://img.shields.io/badge/tests-26%20passed-16a34a?style=flat-square)](#installation-guide新手-3-步驟安裝--完全免打指令)
+[![Tests](https://img.shields.io/badge/tests-Python%2028%20%2B%20Rust%20CI%20passed-16a34a?style=flat-square)](#installation-guide超簡易安裝--免裝-python-3-分鐘上手)
 
 ---
+
+> **⚡ v2.2.0 正式內建 Rust 原生輕量核心（[`rust-core/`](rust-core/README.md)）+ 老闆密碼保護（Boss PIN）**：單一 ~2.7 MB 原生執行檔同時運行 Node R / Node A / Node B（全開僅 **~10–18 MB RAM**、免裝 Python、老舊 2 GB 筆電輕鬆跑 24/7），並與 Python 版 100% 協定與資料庫相容！
 
 ## 五大閉環現況（SSD v2.1 全數落地）
 
@@ -74,22 +76,32 @@ flowchart LR
 
 ---
 
-## Installation Guide（新手 3 步驟安裝 — 完全免打指令！）
+## Installation Guide（超簡易安裝 — 免裝 Python · 3 分鐘上手！）
 
 > 無 IT 背景也能直接上手！詳細圖文步驟、多電腦安裝與防火牆開埠 Q&A 請參閱 **[完整安裝指南 `docs/INSTALLATION.md`](docs/INSTALLATION.md)**。
 
-### 店內電腦設定（只需設定一次，手機完全免安裝 App）
+### ⚡ 方案 A（最簡單 · 強烈推薦）：Rust 單檔免裝版（免裝 Python · 老機省資源）
+
+- **🖥️ Windows 店內電腦（3 步驟免打指令）**：
+  1. 前往 **[Releases 最新版本](https://github.com/leoworld415/P2PServiceApp/releases/latest)** 下載 **`p2p-service-windows-portable.zip`** 並解壓縮。
+  2. 直接**雙擊 [`start_rust_core.bat`](start_rust_core.bat)** → 首次設定 4 碼以上 **老闆密碼 (Boss PIN)** → 自動啟動三端並開啟 **「門市掃碼連線首頁」**（`http://<NODE_R_IP>:8000/`）！
+  3. 員工與老闆手機連上店內 Wi-Fi 後掃描畫面上的 QR Code，點「加入主畫面」即可像 App 一樣使用（手機免裝任何程式）！
+- **🐧 Ubuntu / Debian 老舊筆電（一行安裝、開機自啟、64 MB 記憶體上限）**：
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/leoworld415/P2PServiceApp/main/install_rust_ubuntu.sh | bash
+  ```
+
+> **若手機掃碼後連不上**：Windows 請對 **[`open_firewall_ports.bat`](open_firewall_ports.bat)** 點右鍵 →「以系統管理員身分執行」一次即可。
+
+### 🐍 方案 B：Python 原始碼一鍵安裝版（Windows 雙擊啟動）
 
 1. **安裝 Python 3.10+**：前往 [python.org](https://www.python.org/downloads/windows/) 下載安裝（畫面下方務必勾選 **`Add python.exe to PATH`**）。
-2. **一鍵安裝並啟動**：下載並解壓本專案後，直接**雙擊 [`install_and_start_all.bat`](install_and_start_all.bat)**：
-   - 自動安裝所有依賴套件、自動偵測店內電腦區網 IP（Node R）、自動完成配對，並自動在瀏覽器打開 **「門市掃碼連線首頁」**（`http://<NODE_R_IP>:8000/`）！
-   - 若手機掃碼連不上，對 **[`open_firewall_ports.bat`](open_firewall_ports.bat)** 點右鍵 →「以系統管理員身分執行」一鍵放行私人區網埠號。
-3. **員工與老闆手機掃 QR Code**：連上店內 Wi-Fi 後，用手機相機掃描店內電腦畫面上的 **Node A（技師）** 或 **Node B（老闆）** QR Code，點「加入主畫面」即可像 App 一樣直接使用！
+2. **一鍵安裝並啟動**：下載並解壓原始碼後，直接**雙擊 [`install_and_start_all.bat`](install_and_start_all.bat)**（首次設定老闆密碼並自動開啟門市掃碼首頁）。
 
-> **獨立安裝在其他 Windows 電腦**：直接雙擊 **[`start_node_a.bat`](start_node_a.bat)**（技師電腦）或 **[`start_node_b.bat`](start_node_b.bat)**（老闆電腦），依畫面輸入店內電腦 Node R 的 IP 即可，完全不需輸入指令。
+> **獨立安裝在其他 Windows 電腦**：直接雙擊 **[`start_node_a.bat`](start_node_a.bat)**（技師電腦）或 **[`start_node_b.bat`](start_node_b.bat)**（老闆電腦），依畫面輸入店內電腦 Node R 的 IP 即可（若資料夾內有 `p2p-service.exe` 會自動優先使用免 Python 模式）。
 
 <details>
-<summary>開發者 / Linux / macOS 手動指令與自動化測試（25 項）</summary>
+<summary>開發者 / Linux / macOS 手動指令與自動化測試（Python 28 項 + Rust CI）</summary>
 
 ```bash
 # 1. 建立虛擬環境並安裝依賴

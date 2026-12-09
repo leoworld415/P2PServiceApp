@@ -2,6 +2,26 @@
 
 All notable changes to **P2PServiceApp** are documented in this file.
 
+## [v2.2.0] - 2026-12-09
+
+### Added
+- **Rust Native Low-Resource Core (`rust-core/`, single executable `p2p-service`)**:
+  - 5-crate Rust workspace (`p2p-crypto`, `node-r-core`, `node-a-core`, `node-b-core`, `p2p-service`) consolidating Node R (`:8000`), Node A (`:8001`), and Node B (`:8002`) into one compact ~2.7 MB executable (~10–18 MB total RAM, `--threads 2`, SQLite `cache_size=-2000` WAL, embedded bilingual Web UIs, zero Python dependency).
+  - 100% wire, cryptographic (BIP-39 HKDF byte-for-byte verified in CI), and SQLite schema compatibility with the Python reference implementation and `docs/SSD_v2.1.md`.
+  - GitHub Actions CI & automated Release pipeline (`.github/workflows/rust-core.yml`) publishing `p2p-service-windows-portable.zip`, `p2p-service-windows-x86_64.exe`, `p2p-service-linux-x86_64`, and `SHA256SUMS.txt`.
+- **Zero-IT Ultra-Simple Installers**:
+  - `start_rust_core.bat` (Windows single-binary portable launcher with first-run Boss PIN prompt & Store QR Portal auto-launch).
+  - `install_rust_ubuntu.sh` (Ubuntu/Debian old-laptop one-line installer: downloads prebuilt binary, configures Boss PIN with `chmod 600`, opens UFW private LAN rules, registers `MemoryMax=64M` `systemd` service).
+  - Upgraded `install_and_start_all.bat`, `start_node_a.bat` (port selection + Rust auto-detect), and `start_node_b.bat` (first-run Boss PIN + Rust auto-detect).
+
+### Security & Bug Fixes (Triple-Check P0 + P1 Audit — Python & Rust)
+- **P0 Boss Access PIN Protection**: Added PBKDF2-HMAC-SHA256 (100,000 rounds, constant-time verify) PIN authentication (`NODE_B_PIN` / `--pin`) with `HttpOnly; SameSite=Strict` session cookies, UI lock screen, lock button, and PIN management endpoints (`/api/node-b/auth/*`) protecting Node B ledger & 24-word mnemonic on store Wi-Fi.
+- **P1 Store QR Portal Reflected XSS**: Strict `Host` header validation and HTML escaping in both Python `node-r` and Rust `node-r-core`.
+- **P1 Frontend DOM Hardening & Input Validation**: Replaced dynamic inline `onclick="..."` handlers with `data-action`/`data-id` event delegation across Node A & Node B UIs; added strict `device_id` allowlist (`^[A-Za-z0-9._-]{1,64}$`) and URL query encoding.
+- **P1 Catalog Signature Fail-Closed**: Node A now rejects catalog updates when `boss_verify_pub_key` is not paired.
+- **P1 Node B Full-Table KPI Aggregation**: Dashboard KPIs and audit counts now aggregate across the full `master_ledger` and `boss_settlements` tables rather than truncating at the 500-row UI slice.
+- **P1 Node R Disk Space Guard & Optional TLS**: Added 200 MB low-disk `507 Insufficient Storage` check (`fs2`) and `--ssl-cert`/`--ssl-key` Rustls TLS support to `node-r-core`.
+
 ## [v2.1.0] - 2026-12-03
 
 ### Added

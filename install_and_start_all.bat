@@ -16,8 +16,9 @@ if not exist "%PY%" (
     if errorlevel 1 (
         echo.
         echo [錯誤] 尚未安裝 Python！
-        echo 請先前往 https://www.python.org/downloads/windows/ 下載安裝 Python 3.10+
-        echo 安裝畫面最下方請務必勾選 [Add python.exe to PATH]，再重新雙擊本檔案。
+        echo   - 若想「完全免裝 Python」，請改用 Rust 單檔版：下載 p2p-service.exe 後雙擊 start_rust_core.bat
+        echo   - 或前往 https://www.python.org/downloads/windows/ 安裝 Python 3.10+
+        echo     安裝畫面最下方務必勾選 [Add python.exe to PATH]，再重新雙擊本檔案。
         echo.
         pause
         exit /b 1
@@ -38,6 +39,17 @@ if not exist "%PY%" (
     echo 套件安裝完成！
 ) else (
     echo [1/4] 已偵測到安裝環境，略過套件安裝。
+)
+
+if not exist "%~dp0data" mkdir "%~dp0data"
+if not exist "%~dp0data\node_b.db" (
+    echo.
+    echo [安全設定] 首次啟動請設定 4 碼以上的「老闆密碼 (Boss PIN)」，保護 Node B 總帳與助記詞：
+    :ask_pin
+    set "USER_PIN="
+    set /p USER_PIN=請輸入老闆密碼（至少 4 碼，例如 246810）: 
+    if "%USER_PIN%"=="" goto ask_pin
+    set "NODE_B_PIN=%USER_PIN%"
 )
 
 set "NODE_R_IP=%~1"

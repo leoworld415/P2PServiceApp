@@ -505,3 +505,93 @@ def test_node_r_store_qr_portal_and_pwa_manifests(network):
     m_b = network["b"].get("/static/manifest.json")
     assert m_b.status_code == 200
     assert m_b.json()["display"] == "standalone"
+
+    # P1: Store QR Portal must escape/reject malicious Host header (no reflected XSS)
+    xss_portal = network["r"].get("/", headers={"host": "<script>alert(1)</script>:8000"})
+    assert xss_portal.status_code == 200
+    assert "<script>" not in xss_portal.text
+
+
+def test_boss_pin_auth_and_input_hardening(tmp_path):
+    """P0 Boss PIN protection + P1 device_id validation + P1 Node A catalog fail-closed."""
+    b_pin_settings = node_b_mod.NodeBSettings(
+        db_path=str(tmp_path / "node_b_pin.db"),
+        boss_pin="246810",
+    )
+    with TestClient(node_b_mod.create_app(b_pin_settings)) as b_client:
+        # Unauthenticated status reports pin_enabled=True, authenticated=False
+        st = b_client.get("/api/node-b/auth/status").json()
+        assert st["pin_enabled"] is True
+        assert st["authenticated"] is False
+
+        # Protected APIs MUST return 401 before PIN login
+        assert b_client.get("/api/node-b/state").status_code == 401
+        assert b_client.get("/api/node-b/recovery/mnemonic").status_code == 401
+
+        # Wrong PIN rejected
+        assert b_client.post("/api/node-b/auth/login", json={"pin": "000000"}).status_code == 401
+
+        # Correct PIN unlocks and sets HttpOnly session cookie
+        login = b_client.post("/api/node-b/auth/login", json={"pin": "246810"})
+        assert login.status_code == 200
+        assert "node_b_session=" in login.headers.get("set-cookie", "")
+        assert "httponly" in login.headers.get("set-cookie", "").lower()
+
+        # Authenticated requests succeed
+        state = b_client.get("/api/node-b/state")
+        assert state.status_code == 200
+        assert state.json()["profile"]["pin_enabled"] is True
+
+        # Unsafe device_id rejected
+        bad_dev = b_client.post(
+            "/api/node-b/devices/register",
+            json={
+                "device_id": "T1' OR 1=1",
+                "display_name": "Bad",
+                "verify_pub_key": "00" * 32,
+                "encrypt_pub_key": "11" * 32,
+                "sync_to_relay": False,
+            },
+        )
+        assert bad_dev.status_code == 400
+
+        # Updating PIN requires current PIN
+        assert (
+            b_client.post(
+                "/api/node-b/auth/set-pin",
+                json={"current_pin": "wrong", "new_pin": "998877"},
+            ).status_code
+            == 401
+        )
+        assert (
+            b_client.post(
+                "/api/node-b/auth/set-pin",
+                json={"current_pin": "246810", "new_pin": "998877"},
+            ).status_code
+            == 200
+        )
+
+        # Logout revokes session -> 401 again
+        assert b_client.post("/api/node-b/auth/logout").status_code == 200
+        assert b_client.get("/api/node-b/state").status_code == 401
+
+        # New PIN works
+        assert b_client.post("/api/node-b/auth/login", json={"pin": "998877"}).status_code == 200
+        assert b_client.get("/api/node-b/state").status_code == 200
+
+    # P1: Node A rejects unsafe device_id
+    a_settings = node_a_mod.NodeASettings(db_path=str(tmp_path / "node_a_hardened.db"))
+    with TestClient(node_a_mod.create_app(a_settings)) as a_client:
+        bad_a = a_client.post(
+            "/api/node-a/config/profile",
+            json={"device_id": "T1<script>"},
+        )
+        assert bad_a.status_code == 400
+
+
+def test_boss_pin_hash_format():
+    """Verify PBKDF2-HMAC-SHA256 PIN hashing & constant-time verification."""
+    h = node_b_mod.hash_pin("123456")
+    assert h.startswith("pbkdf2_sha256$")
+    assert node_b_mod.verify_pin("123456", h) is True
+    assert node_b_mod.verify_pin("654321", h) is False

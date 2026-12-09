@@ -235,7 +235,7 @@ function renderCatalog() {
       : fmtMoney(svc.commission_value);
     const activeCls = selectedServiceId === svc.service_id ? "selected" : "";
     return `
-      <button type="button" class="catalog-tile ${activeCls}" onclick="pickService('${svc.service_id}')">
+      <button type="button" class="catalog-tile ${activeCls}" data-action="pick-service" data-id="${escapeHtml(svc.service_id)}">
         <div class="svc-name">${escapeHtml(svc.name)}</div>
         <div class="svc-meta">${svc.default_duration} min · ${commText}</div>
         <div class="svc-price">${fmtMoney(svc.suggested_price_cents)}</div>
@@ -277,7 +277,7 @@ function renderRecords() {
       ? `<span class="badge badge-teal">${t("customerConfirmed")}</span>`
       : "";
     const revBtn = !isRev
-      ? `<button type="button" class="btn btn-secondary btn-sm" onclick="openReversalModal('${r.record_id}')">${t("btnReverse")}</button>`
+      ? `<button type="button" class="btn btn-secondary btn-sm" data-action="open-reversal" data-id="${escapeHtml(r.record_id)}">${t("btnReverse")}</button>`
       : "";
     return `
       <div class="record-item ${isRev ? "reversal" : ""}">
@@ -586,6 +586,15 @@ document.getElementById("importBossBtn").addEventListener("click", async () => {
   } catch (err) {
     showToast(`Invalid Boss Pairing JSON: ${err.message}`, true);
   }
+});
+
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-action]");
+  if (!btn) return;
+  const action = btn.dataset.action;
+  const id = btn.dataset.id || "";
+  if (action === "pick-service") pickService(id);
+  else if (action === "open-reversal") openReversalModal(id);
 });
 
 loadState().catch((e) => showToast(e.message, true));

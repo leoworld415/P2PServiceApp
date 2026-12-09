@@ -19,9 +19,13 @@ from __future__ import annotations
 import argparse
 import base64
 import csv
+import hashlib
+import hmac
 import io
 import json
 import os
+import re
+import secrets
 import sqlite3
 import sys
 import time
@@ -35,7 +39,7 @@ from typing import Any, Generator
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -61,6 +65,26 @@ from shared.crypto_v21 import (  # noqa: E402
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+SESSION_COOKIE_NAME = "node_b_session"
+SESSION_TTL_SECONDS = 12 * 3600
+
+
+def hash_pin(pin: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt, 100_000)
+    return f"pbkdf2_sha256${salt.hex()}${dk.hex()}"
+
+
+def verify_pin(pin: str, stored: str) -> bool:
+    try:
+        scheme, salt_hex, hash_hex = stored.split("$", 2)
+        if scheme != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), bytes.fromhex(salt_hex), 100_000)
+        return hmac.compare_digest(dk.hex(), hash_hex)
+    except Exception:
+        return False
 
 DEFAULT_STARTER_CATALOG = [
     ("SVC-BODY-60", "全身指壓按摩 / Full Body Massage (60m)", 60, 12000, "PERCENTAGE_BPS", 3500),
@@ -89,6 +113,7 @@ class NodeBSettings:
     default_shop_name: str = field(default_factory=lambda: _env("NODE_B_SHOP_NAME", "禪意養生館 · Zen Salon"))
     default_relay_url: str = field(default_factory=lambda: _env("NODE_R_URL", "http://192.168.1.10:8000"))
     force_relay_url: bool = False
+    boss_pin: str | None = field(default_factory=lambda: os.environ.get("NODE_B_PIN") or None)
     clock_skew_record_threshold_sec: int = 600
     relay_clock_anomaly_threshold_sec: int = 120
     http_transport: httpx.BaseTransport | None = None
@@ -238,6 +263,9 @@ def init_db(settings: NodeBSettings) -> None:
             _set_cfg(conn, "catalog_version", "0")
         elif settings.force_relay_url and settings.default_relay_url:
             _set_cfg(conn, "relay_url", settings.default_relay_url.strip().rstrip("/"))
+
+        if settings.boss_pin:
+            _set_cfg(conn, "boss_pin_hash", hash_pin(settings.boss_pin.strip()))
 
         cat_count = conn.execute("SELECT COUNT(*) AS n FROM catalog_items").fetchone()["n"]
         if cat_count == 0:
@@ -501,6 +529,15 @@ class RestoreBackupRequest(BaseModel):
     backup_blob: str
 
 
+class PinLoginRequest(BaseModel):
+    pin: str = Field(..., min_length=1, max_length=128)
+
+
+class SetPinRequest(BaseModel):
+    new_pin: str = Field(..., min_length=4, max_length=128)
+    current_pin: str | None = None
+
+
 def create_app(settings: NodeBSettings | None = None) -> FastAPI:
     settings = settings or NodeBSettings()
 
@@ -512,7 +549,40 @@ def create_app(settings: NodeBSettings | None = None) -> FastAPI:
 
     app = FastAPI(title="Node B - Boss Site (SSD v2.1)", version="2.1", lifespan=lifespan)
     app.state.settings = settings
+    app.state.sessions: dict[str, int] = {}
     init_db(settings)
+
+    def _pin_hash(db_path: str) -> str:
+        with connect(db_path) as conn:
+            return _get_cfg(conn, "boss_pin_hash", "")
+
+    def _is_authenticated(request: Request) -> bool:
+        token = request.cookies.get(SESSION_COOKIE_NAME)
+        if not token:
+            return False
+        exp = request.app.state.sessions.get(token)
+        if exp is None:
+            return False
+        if exp < int(time.time()):
+            request.app.state.sessions.pop(token, None)
+            return False
+        return True
+
+    @app.middleware("http")
+    async def boss_pin_auth_middleware(request: Request, call_next):
+        path = request.url.path
+        if path.startswith("/api/node-b/") and path not in {
+            "/api/node-b/auth/status",
+            "/api/node-b/auth/login",
+            "/api/node-b/auth/logout",
+        }:
+            stored = _pin_hash(request.app.state.settings.db_path)
+            if stored and not _is_authenticated(request):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Boss PIN authentication required"},
+                )
+        return await call_next(request)
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -520,6 +590,66 @@ def create_app(settings: NodeBSettings | None = None) -> FastAPI:
     @app.get("/")
     def index():
         return FileResponse(str(STATIC_DIR / "index.html"))
+
+    @app.get("/api/node-b/auth/status")
+    def auth_status(request: Request) -> dict[str, Any]:
+        stored = _pin_hash(request.app.state.settings.db_path)
+        pin_enabled = bool(stored)
+        return {
+            "pin_enabled": pin_enabled,
+            "authenticated": (not pin_enabled) or _is_authenticated(request),
+        }
+
+    @app.post("/api/node-b/auth/login")
+    def auth_login(req: PinLoginRequest, request: Request) -> JSONResponse:
+        stored = _pin_hash(request.app.state.settings.db_path)
+        if not stored:
+            return JSONResponse({"status": "success", "pin_enabled": False})
+        if not verify_pin(req.pin.strip(), stored):
+            raise HTTPException(status_code=401, detail="Invalid Boss PIN")
+        token = secrets.token_urlsafe(32)
+        request.app.state.sessions[token] = int(time.time()) + SESSION_TTL_SECONDS
+        resp = JSONResponse({"status": "success", "authenticated": True})
+        resp.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            httponly=True,
+            samesite="strict",
+            max_age=SESSION_TTL_SECONDS,
+            path="/",
+        )
+        return resp
+
+    @app.post("/api/node-b/auth/logout")
+    def auth_logout(request: Request) -> JSONResponse:
+        token = request.cookies.get(SESSION_COOKIE_NAME)
+        if token:
+            request.app.state.sessions.pop(token, None)
+        resp = JSONResponse({"status": "success"})
+        resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+        return resp
+
+    @app.post("/api/node-b/auth/set-pin")
+    def auth_set_pin(req: SetPinRequest, request: Request) -> JSONResponse:
+        stored = _pin_hash(request.app.state.settings.db_path)
+        if stored:
+            if not req.current_pin or not verify_pin(req.current_pin.strip(), stored):
+                raise HTTPException(status_code=401, detail="Current PIN is incorrect")
+        with connect(request.app.state.settings.db_path) as conn:
+            _set_cfg(conn, "boss_pin_hash", hash_pin(req.new_pin.strip()))
+        request.app.state.sessions.clear()
+        token = secrets.token_urlsafe(32)
+        request.app.state.sessions[token] = int(time.time()) + SESSION_TTL_SECONDS
+        resp = JSONResponse({"status": "success", "pin_enabled": True})
+        resp.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            httponly=True,
+            samesite="strict",
+            max_age=SESSION_TTL_SECONDS,
+            path="/",
+        )
+        return resp
 
     @app.get("/api/node-b/state")
     def get_state(request: Request) -> dict[str, Any]:
@@ -546,14 +676,38 @@ def create_app(settings: NodeBSettings | None = None) -> FastAPI:
                 "SELECT * FROM master_ledger ORDER BY imported_at DESC, seq_no DESC LIMIT 500"
             ).fetchall()
             ledger = []
-            audit_counts: dict[str, int] = defaultdict(int)
             for r in ledger_rows:
                 item = dict(r)
-                flags = json.loads(item["audit_flags"] or "[]")
-                item["audit_flags"] = flags
-                for f in flags:
-                    audit_counts[f] += 1
+                item["audit_flags"] = json.loads(item["audit_flags"] or "[]")
                 ledger.append(item)
+
+            # Full-table SQL aggregation (never truncated by UI LIMIT 500 / LIMIT 200)
+            agg_ledger = conn.execute(
+                """
+                SELECT COUNT(*) AS total_records,
+                       COALESCE(SUM(CASE WHEN record_type = 'SERVICE' THEN 1 ELSE 0 END), 0) AS total_orders,
+                       COALESCE(SUM(custom_price_cents), 0) AS total_rev,
+                       COALESCE(SUM(commission_due_cents), 0) AS total_comm
+                FROM master_ledger
+                """
+            ).fetchone()
+            total_records_all = int(agg_ledger["total_records"])
+            total_orders = int(agg_ledger["total_orders"])
+            total_rev = int(agg_ledger["total_rev"])
+            total_comm = int(agg_ledger["total_comm"])
+
+            audit_counts: dict[str, int] = defaultdict(int)
+            for fl_row in conn.execute(
+                "SELECT audit_flags FROM master_ledger WHERE audit_flags IS NOT NULL AND audit_flags != '[]'"
+            ).fetchall():
+                for f in json.loads(fl_row["audit_flags"] or "[]"):
+                    audit_counts[f] += 1
+
+            total_settled = int(
+                conn.execute(
+                    "SELECT COALESCE(SUM(amount_received_cents), 0) AS s FROM boss_settlements"
+                ).fetchone()["s"]
+            )
 
             therapist_rows = conn.execute(
                 "SELECT * FROM therapist_chain_state ORDER BY status ASC, device_id ASC"
@@ -577,11 +731,6 @@ def create_app(settings: NodeBSettings | None = None) -> FastAPI:
                 ).fetchall()
             ]
 
-            total_orders = sum(1 for r in ledger if r["record_type"] == "SERVICE")
-            total_rev = sum(int(r["custom_price_cents"]) for r in ledger)
-            total_comm = sum(int(r["commission_due_cents"]) for r in ledger)
-            total_settled = sum(int(s["amount_received_cents"]) for s in settlements)
-
             bootstrap_cmd = (
                 f"python node-r/node_r.py register --device-id {boss_device_id} "
                 f"--role BOSS --pubkey {verify_pub} --encrypt-pubkey {encrypt_pub}"
@@ -598,6 +747,7 @@ def create_app(settings: NodeBSettings | None = None) -> FastAPI:
                     "catalog_version": int(_get_cfg(conn, "catalog_version", "0")),
                     "clock_offset": int(_get_cfg(conn, "clock_offset", "0")),
                     "relay_clock_anomaly": _get_cfg(conn, "relay_clock_anomaly", "0") == "1",
+                    "pin_enabled": bool(_get_cfg(conn, "boss_pin_hash", "")),
                     "bootstrap_cli": bootstrap_cmd,
                 },
                 "pairing": {
@@ -606,7 +756,7 @@ def create_app(settings: NodeBSettings | None = None) -> FastAPI:
                     "qr_svg": make_qr_svg(pairing_json),
                 },
                 "summary": {
-                    "total_records": len(ledger),
+                    "total_records": total_records_all,
                     "total_service_orders": total_orders,
                     "total_revenue_cents": total_rev,
                     "total_commission_due_cents": total_comm,
@@ -641,6 +791,12 @@ def create_app(settings: NodeBSettings | None = None) -> FastAPI:
     @app.post("/api/node-b/devices/register")
     def register_therapist(req: RegisterTherapistRequest, request: Request) -> dict[str, Any]:
         current: NodeBSettings = request.app.state.settings
+        dev_clean = req.device_id.strip()
+        if not SAFE_ID_RE.match(dev_clean):
+            raise HTTPException(
+                status_code=400,
+                detail="device_id may only contain letters, numbers, '.', '_', and '-'",
+            )
         try:
             bytes.fromhex(req.verify_pub_key)
             bytes.fromhex(req.encrypt_pub_key)
@@ -1501,6 +1657,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--device-id", default=None)
     parser.add_argument("--shop-name", default=None)
     parser.add_argument("--relay-url", default=None)
+    parser.add_argument("--pin", default=None, help="Boss access PIN (protects Boss UI/API on LAN)")
     args = parser.parse_args(argv)
 
     settings = NodeBSettings()
@@ -1517,6 +1674,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.relay_url:
         settings.default_relay_url = args.relay_url.strip().rstrip("/")
         settings.force_relay_url = True
+    if args.pin:
+        settings.boss_pin = args.pin.strip()
 
     import uvicorn
 

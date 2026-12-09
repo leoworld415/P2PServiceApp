@@ -1,5 +1,6 @@
 .venv/
 data/
+rust-core/target/
 __pycache__/
 *.pyc
 *.db
