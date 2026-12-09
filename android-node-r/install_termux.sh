@@ -7,7 +7,7 @@ set -euo pipefail
 APP_DIR="${HOME}/p2pservice-noder"
 DATA_DIR="${APP_DIR}/data"
 REPO_URL="https://github.com/leoworld415/P2PServiceApp.git"
-BRANCH="feat/android-node-r"
+BRANCH="main"
 
 echo "============================================================"
 echo "  P2PServiceApp · 舊 Android 手機 Node R 掃碼配對站 (Termux)"

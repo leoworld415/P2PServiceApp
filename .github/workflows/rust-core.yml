@@ -2,7 +2,7 @@ name: Rust Core CI & Release Binaries
 
 on:
   push:
-    branches: [feat/rust-core, main]
+    branches: [feat/rust-core, feat/android-node-r, main]
     tags: ["v*"]
   pull_request:
     branches: [main]
@@ -20,7 +20,7 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Run Rust workspace tests (crypto, node-r, full 5-closed-loop)
+      - name: Run Rust workspace tests (crypto, node-r, JNI, QR pairing, full 5-closed-loop)
         working-directory: rust-core
         run: |
           set +e
@@ -97,10 +97,100 @@ jobs:
           name: p2p-service-windows-x86_64
           path: rust-core/target/release/p2p-service.exe
 
+  build-android-apk:
+    name: Build Android Node R APK (ARM64 + ARMv7 Rust JNI)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust stable with Android ARM64 + ARMv7 targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Build native Rust JNI library (arm64-v8a + armeabi-v7a)
+        working-directory: rust-core
+        run: |
+          set +e
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT}}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+            NDK_DIR="$(ls -d "$SDK_DIR"/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+          fi
+          echo "Using Android NDK: $NDK_DIR"
+          NDK_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android24-clang"
+
+          export CC_armv7_linux_androideabi="$NDK_BIN/armv7a-linux-androideabi24-clang"
+          export AR_armv7_linux_androideabi="$NDK_BIN/llvm-ar"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$NDK_BIN/armv7a-linux-androideabi24-clang"
+
+          cargo build --release -p p2p-android-jni --target aarch64-linux-android --color=never > /tmp/ndk64.log 2>&1
+          rc64=$?
+          cat /tmp/ndk64.log
+          if [ $rc64 -ne 0 ]; then
+            grep -E "(error\[|error:|FAILED|cannot find)" /tmp/ndk64.log | head -n 9 | while IFS= read -r line; do
+              echo "::error::[arm64] $line"
+            done
+            exit $rc64
+          fi
+
+          cargo build --release -p p2p-android-jni --target armv7-linux-androideabi --color=never > /tmp/ndk32.log 2>&1
+          rc32=$?
+          cat /tmp/ndk32.log
+          if [ $rc32 -ne 0 ]; then
+            grep -E "(error\[|error:|FAILED|cannot find)" /tmp/ndk32.log | head -n 9 | while IFS= read -r line; do
+              echo "::error::[armv7] $line"
+            done
+            exit $rc32
+          fi
+
+          mkdir -p ../android-node-r/app/src/main/jniLibs/arm64-v8a
+          mkdir -p ../android-node-r/app/src/main/jniLibs/armeabi-v7a
+          cp target/aarch64-linux-android/release/libp2p_android_jni.so ../android-node-r/app/src/main/jniLibs/arm64-v8a/
+          cp target/armv7-linux-androideabi/release/libp2p_android_jni.so ../android-node-r/app/src/main/jniLibs/armeabi-v7a/
+          ls -lh ../android-node-r/app/src/main/jniLibs/*/*.so
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Assemble Android APK (Release)
+        working-directory: android-node-r
+        run: |
+          set +e
+          gradle assembleRelease --no-daemon > /tmp/gradle.log 2>&1
+          rc=$?
+          cat /tmp/gradle.log
+          if [ $rc -ne 0 ]; then
+            grep -E "(e: |FAILURE:|ERROR:|Exception)" /tmp/gradle.log | head -n 9 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit $rc
+          fi
+          cp app/build/outputs/apk/release/app-release.apk ../P2PServiceApp-NodeR-Android.apk
+          ls -lh ../P2PServiceApp-NodeR-Android.apk
+
+      - name: Upload Android APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: P2PServiceApp-NodeR-Android-APK
+          path: P2PServiceApp-NodeR-Android.apk
+
   publish-release:
     name: Publish GitHub Release Assets
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test-and-interop, build-windows]
+    needs: [test-and-interop, build-windows, build-android-apk]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -119,6 +209,12 @@ jobs:
           name: p2p-service-windows-x86_64
           path: dist/windows
 
+      - name: Download Android APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: P2PServiceApp-NodeR-Android-APK
+          path: dist/android
+
       - name: Package portable release bundles & checksums
         run: |
           mkdir -p release-assets portable-win/docs
@@ -127,12 +223,14 @@ jobs:
 
           cp dist/windows/p2p-service.exe release-assets/p2p-service-windows-x86_64.exe
 
+          cp dist/android/P2PServiceApp-NodeR-Android.apk release-assets/P2PServiceApp-NodeR-Android.apk
+
           cp dist/windows/p2p-service.exe portable-win/p2p-service.exe
           cp start_rust_core.bat open_firewall_ports.bat start_node_a.bat start_node_b.bat portable-win/
           cp docs/INSTALLATION.md portable-win/docs/INSTALLATION.md
           (cd portable-win && zip -r ../release-assets/p2p-service-windows-portable.zip .)
 
-          (cd release-assets && sha256sum p2p-service-windows-portable.zip p2p-service-windows-x86_64.exe p2p-service-linux-x86_64 > SHA256SUMS.txt)
+          (cd release-assets && sha256sum P2PServiceApp-NodeR-Android.apk p2p-service-windows-portable.zip p2p-service-windows-x86_64.exe p2p-service-linux-x86_64 > SHA256SUMS.txt)
           ls -lh release-assets/
 
       - name: Create or update GitHub Release
@@ -141,38 +239,38 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           cat > /tmp/release_notes.md <<'NOTES'
-          ## 🚀 P2PServiceApp v2.2.0 — Rust 原生輕量核心 · 安全強化 · 零門檻一鍵安裝
+          ## 📱 P2PServiceApp v2.3.0 — 舊 Android 手機變身 Node R 掃碼配對站 · 全平台單檔零門檻
 
-          專為無 IT 背景實體門市與**老舊筆電（2 GB RAM / 雙核心）**打造：單一原生執行檔（全開三端僅 **~10–18 MB RAM**），完全免裝 Python，並補齊全套 P0/P1 安全防護！
+          不用買伺服器、不用開電腦！找一支抽屜裡的 **舊 Android 7.0+ 手機** 裝上 APK、插上電源連上店內 Wi-Fi，立刻變身 **24/7 門市零信任盲遞中繼 + 掃碼配對立牌** —— **老闆與技師各掃一次螢幕上的 QR Code 就完成配對！**
 
-          ### 📦 一鍵下載（免裝 Python · 推薦新手！）
+          ### 📦 一鍵下載（免裝 Python · 三種舊設備任選）
 
-          - **🖥️ Windows 店內電腦（最簡單！）**：下載下方 **`p2p-service-windows-portable.zip`** → 解壓縮 → 直接**雙擊 `start_rust_core.bat`** → 首次設定 4 碼以上「老闆密碼」→ 手機掃螢幕 QR Code 即可使用！
-          - **🐧 Ubuntu / Debian 老舊筆電（一行安裝、開機自啟、記憶體上限 64 MB）**：
+          - **📱 舊 Android 手機（Android 7.0+，同時支援 ARM64 & 32-bit ARMv7）**：
+            下載下方 **`P2PServiceApp-NodeR-Android.apk`** → 安裝開啟 → 螢幕直接顯示「👔 老闆配對 QR」與「💆 技師配對 QR」！（純中繼模式僅佔 ~5 MB RAM，亦可一鍵切換「單機全開 R+A+B 免裝網頁模式」）
+          - **🖥️ Windows 店內電腦（最簡單！）**：
+            下載下方 **`p2p-service-windows-portable.zip`** → 解壓縮 → 雙擊 **`start_rust_core.bat`** → 設定 4 碼以上老闆密碼 → 手機掃 QR Code 即用！
+          - **🐧 Ubuntu / Debian 老舊筆電（免編譯秒裝、開機自啟、64 MB 記憶體上限）**：
             ```bash
             curl -fsSL https://raw.githubusercontent.com/leoworld415/P2PServiceApp/main/install_rust_ubuntu.sh | bash
             ```
 
-          ### ✨ 本版亮點
+          ### ✨ v2.3.0 新增亮點
 
-          1. **Rust 原生低資源核心 (`p2p-service`)**：
-             - 單一 ~2.7 MB 靜態原生執行檔整合 Node R (:8000) + Node A (:8001) + Node B (:8002)，內嵌 SQLite WAL（每庫 2 MB 快取上限）與繁中／英文網頁介面，預設 `--threads 2`。
-             - 100% 相容 SSD v2.1 協定、BIP-39 HKDF 金鑰、加密信封與既有 SQLite 資料庫。
-          2. **全數 P0 + P1 安全與正確性修補（Python + Rust 雙核心同步）**：
-             - **P0 老闆總控台密碼鎖（Boss PIN）**：PBKDF2-HMAC-SHA256（100,000 次加鹽雜湊）+ `HttpOnly; SameSite=Strict` 工作階段 Cookie，徹底保護區網內 Node B 總帳與 24 字助記詞。
-             - **P1 Store QR Portal 反射型 XSS 防護**：嚴格驗證 `Host` 標頭並進行 HTML 跳脫。
-             - **P1 前端事件委派與輸入白名單**：全面移除內聯 `onclick` 拼接，加上 `device_id` 安全白名單與查詢參數 URL 編碼。
-             - **P1 目錄驗章 Fail-Closed**：未與老闆配對前拒絕套用未驗章服務目錄。
-             - **P1 KPI 全表 SQL 聚合**：修正總帳超過 500 筆時首頁營收／回佣統計被截斷問題。
-             - **P1 磁碟低容量保護與可選 TLS**：Rust Node R 補齊 200 MB 低容量 `507` 保護與 `--ssl-cert`/`--ssl-key` HTTPS 支援。
-          3. **自動化驗證**：Python 28 項測試 + Rust 全工作區單元／整合測試 + 跨語言 BIP-39 HKDF 位元組比對全數通過。
+          1. **Android Node R 原生掃碼配對站 (`P2PServiceApp-NodeR-Android.apk`)**：
+             - 內嵌原生 Rust JNI 核心 (`p2p-android-jni`，支援 `arm64-v8a` + `armeabi-v7a`)，於 Android 前景服務 (`ForegroundService` + `WakeLock` + `WifiLock` + 螢幕常亮) 穩定運行。
+             - **零信任實體臨場配對協定**：`/kiosk` 與 `/api/v2/pairing/kiosk-state` 嚴格限定僅限本機螢幕 (`127.0.0.1`) 讀取，杜絕區網遠端竊取配對碼；128-bit 一次性 5 分鐘有效 Token，掃完原子作廢並自動換新。
+          2. **老闆與技師一掃即通（免打 IP · 免複製貼上 JSON）**：
+             - **步驟 1**：老闆在 Node B「裝置與配對」掃描舊手機上的「👔 老闆配對 QR」→ 立即綁定 Node R 白名單，舊手機螢幕亮綠燈並自動將老闆公鑰整合進技師 QR。
+             - **步驟 2**：技師在 Node A「裝置配對」掃描舊手機上的「💆 技師配對 QR」→ 一次同時完成 Node R 白名單加入 + 鎖定老闆 `Ed25519` / `X25519` 公鑰。
+             - **步驟 3**：老闆按「拉取密文並稽核」時自動從 Node R 同步所有已掃碼配對的技師清單並完成端到端解密對帳。
+          3. **全平台自動化驗證**：Rust 全工作區測試 + 跨語言 BIP-39 HKDF 位元組比對 + Python 29 項閉環與防弊測試 + Android ARM64/ARMv7 APK 建置全數通過。
           NOTES
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "$TAG - Rust Native Core, Boss PIN Security & Zero-IT Install" --notes-file /tmp/release_notes.md
+            gh release edit "$TAG" --title "$TAG - Android Node R QR Pairing Kiosk APK & All-Platform Rust Core" --notes-file /tmp/release_notes.md
             gh release upload "$TAG" release-assets/* --clobber
           else
             gh release create "$TAG" release-assets/* \
-              --title "$TAG - Rust Native Core, Boss PIN Security & Zero-IT Install" \
+              --title "$TAG - Android Node R QR Pairing Kiosk APK & All-Platform Rust Core" \
               --notes-file /tmp/release_notes.md
           fi

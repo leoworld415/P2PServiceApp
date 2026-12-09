@@ -1,4 +1,4 @@
-# 📱 把舊 Android 手機變身「門市 Node R 掃碼配對站」(`feat/android-node-r`)
+# 📱 把舊 Android 手機變身「門市 Node R 掃碼配對站」(`v2.3.0`)
 
 不用買主機、不用開電腦、不怕停電斷線！隨便找一支抽屜裡的 **舊 Android 手機（Android 7.0 以上即可）** 插上電源、連上店內 Wi-Fi，立刻變身 24/7 **零信任盲遞中繼 + 掃碼配對立牌**！
 
@@ -7,7 +7,7 @@
 ## 🌟 老闆與技師只要 3 步驟，掃碼即配對（免打 IP、免貼指令！）
 
 ### 第 1 步：在舊 Android 手機安裝 APK（1 分鐘）
-1. 前往 GitHub **Actions → Android Node R APK & Pairing CI**（或 Releases）下載 **`P2PServiceApp-NodeR-Android.apk`**（內建 Rust 原生 `arm64-v8a` + `armeabi-v7a` 核心，支援 64 位元與老舊 32 位元安卓機）。
+1. 前往 GitHub **[Releases 最新版本](https://github.com/leoworld415/P2PServiceApp/releases/latest)** 直接下載 **`P2PServiceApp-NodeR-Android.apk`**（僅 ~5.5 MB，內建 Rust 原生 `arm64-v8a` + `armeabi-v7a` 核心，支援 64 位元與老舊 32 位元安卓機）。
 2. 點開 APK 完成安裝並開啟 **「P2P Node R 配對站」**：
    - App 會自動啟動背景前景服務（Foreground Service + WakeLock + Wi-Fi 鎖定），螢幕保持常亮顯示 **「老闆配對 QR」** 與 **「技師配對 QR」**。
    - **完全零信任**：在預設的「純中繼模式」下，舊手機記憶體僅佔 **~5 MB**，且**絕不存放老闆或技師的任何私鑰**。
@@ -41,5 +41,5 @@
 ## 🛠️ 備選方案：使用 Termux 在舊 Android 手機啟動
 若您的舊手機已安裝 [Termux](https://f-droid.org/packages/com.termux/)，也可一行啟動：
 ```bash
-curl -fsSL https://raw.githubusercontent.com/leoworld415/P2PServiceApp/feat/android-node-r/android-node-r/install_termux.sh | bash
+curl -fsSL https://raw.githubusercontent.com/leoworld415/P2PServiceApp/main/android-node-r/install_termux.sh | bash
 ```

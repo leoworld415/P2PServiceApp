@@ -11,8 +11,8 @@ android {
         applicationId = "com.p2pservice.noder"
         minSdk = 24
         targetSdk = 34
-        versionCode = 220
-        versionName = "2.2.0-android"
+        versionCode = 230
+        versionName = "2.3.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
