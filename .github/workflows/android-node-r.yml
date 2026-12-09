@@ -55,29 +55,51 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
 
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
-
       - name: Build native Rust JNI library (arm64-v8a + armeabi-v7a)
         working-directory: rust-core
         run: |
           set +e
           NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT}}}"
-          echo "Using Android NDK: $NDK_DIR"
-          ANDROID_NDK_HOME="$NDK_DIR" cargo ndk \
-            -t arm64-v8a \
-            -t armeabi-v7a \
-            -p 24 \
-            -o ../android-node-r/app/src/main/jniLibs \
-            build --release -p p2p-android-jni > /tmp/ndk.log 2>&1
-          rc=$?
-          cat /tmp/ndk.log
-          if [ $rc -ne 0 ]; then
-            grep -E "(error\[|error:|FAILED)" /tmp/ndk.log | head -n 9 | while IFS= read -r line; do
-              echo "::error::$line"
-            done
-            exit $rc
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+            NDK_DIR="$(ls -d "$SDK_DIR"/ndk/* 2>/dev/null | sort -V | tail -n 1)"
           fi
+          echo "Using Android NDK: $NDK_DIR"
+          NDK_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          ls -la "$NDK_BIN" | head -n 10
+
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android24-clang"
+
+          export CC_armv7_linux_androideabi="$NDK_BIN/armv7a-linux-androideabi24-clang"
+          export AR_armv7_linux_androideabi="$NDK_BIN/llvm-ar"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$NDK_BIN/armv7a-linux-androideabi24-clang"
+
+          cargo build --release -p p2p-android-jni --target aarch64-linux-android --color=never > /tmp/ndk64.log 2>&1
+          rc64=$?
+          cat /tmp/ndk64.log
+          if [ $rc64 -ne 0 ]; then
+            grep -E "(error\[|error:|FAILED|cannot find)" /tmp/ndk64.log | head -n 9 | while IFS= read -r line; do
+              echo "::error::[arm64] $line"
+            done
+            exit $rc64
+          fi
+
+          cargo build --release -p p2p-android-jni --target armv7-linux-androideabi --color=never > /tmp/ndk32.log 2>&1
+          rc32=$?
+          cat /tmp/ndk32.log
+          if [ $rc32 -ne 0 ]; then
+            grep -E "(error\[|error:|FAILED|cannot find)" /tmp/ndk32.log | head -n 9 | while IFS= read -r line; do
+              echo "::error::[armv7] $line"
+            done
+            exit $rc32
+          fi
+
+          mkdir -p ../android-node-r/app/src/main/jniLibs/arm64-v8a
+          mkdir -p ../android-node-r/app/src/main/jniLibs/armeabi-v7a
+          cp target/aarch64-linux-android/release/libp2p_android_jni.so ../android-node-r/app/src/main/jniLibs/arm64-v8a/
+          cp target/armv7-linux-androideabi/release/libp2p_android_jni.so ../android-node-r/app/src/main/jniLibs/armeabi-v7a/
           ls -lh ../android-node-r/app/src/main/jniLibs/*/*.so
 
       - name: Setup JDK 17
