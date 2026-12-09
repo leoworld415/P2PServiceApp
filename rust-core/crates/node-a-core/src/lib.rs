@@ -608,7 +608,7 @@ async fn claim_relay_pairing(
     let mut qr_boss_ep = req.boss_encrypt_pub_key.unwrap_or_default().trim().to_ascii_lowercase();
 
     if let Some(ref raw) = req.qr_json {
-        let parsed: Value = match serde_json::from_str(raw) {
+        let parsed: Value = match serde_json::from_str::<Value>(raw) {
             Ok(v) if v.is_object() => v,
             _ => return json_err(StatusCode::BAD_REQUEST, "Invalid pairing QR JSON"),
         };
