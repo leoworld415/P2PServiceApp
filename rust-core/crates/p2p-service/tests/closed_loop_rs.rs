@@ -351,7 +351,7 @@ async fn test_rust_android_node_r_one_scan_qr_pairing_closed_loop() {
     r_set.min_free_bytes = 0;
 
     // Bind Node R on ephemeral localhost port and set matching port/lan_ip for QR URLs
-    let r_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let r_addr = r_listener.local_addr().unwrap();
     r_set.port = r_addr.port();
     r_set.lan_ip_override = Some("127.0.0.1".to_string());
