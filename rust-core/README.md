@@ -28,13 +28,13 @@ rust-core/
 
 ## 超簡易安裝方式（完全免裝 Python！）
 
-### 方式一：Windows 單檔雙擊啟動（無 IT 背景推薦）
-1. 前往 GitHub 專案 **Actions → Rust Core CI & Release Binaries** 下載 `p2p-service-windows-x86_64`（約 2.5 MB），解壓後將 `p2p-service.exe` 放進本資料夾。
+### 方式一：Windows 懶人包雙擊啟動（無 IT 背景推薦）
+1. 前往 GitHub **[Releases 最新版本](https://github.com/leoworld415/P2PServiceApp/releases/latest)** 下載 **`p2p-service-windows-portable.zip`**（約 2.7 MB）並解壓縮。
 2. 直接**雙擊 [`start_rust_core.bat`](../start_rust_core.bat)**，首次啟動輸入一組 **4 碼以上老闆密碼 (Boss PIN)**，就會自動啟動全部三端並開啟門市 QR 連線首頁！
 
-### 方式二：Ubuntu / Debian 老舊筆電一行全自動安裝（開機自動常駐）
+### 方式二：Ubuntu / Debian 老舊筆電一行全自動安裝（免編譯秒裝 · 開機自動常駐）
 ```bash
-curl -fsSL https://raw.githubusercontent.com/leoworld415/P2PServiceApp/feat/rust-core/install_rust_ubuntu.sh | bash
+curl -fsSL https://raw.githubusercontent.com/leoworld415/P2PServiceApp/main/install_rust_ubuntu.sh | bash
 ```
 腳本會自動完成：安裝執行檔、引導設定老闆密碼（權限 `600`）、僅對私有區網開放 `8000-8002` UFW 防火牆、並註冊 `MemoryMax=64M` 的 `systemd` 常駐服務。
 

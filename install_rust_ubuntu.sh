@@ -10,7 +10,8 @@ DATA_DIR="${P2P_DATA_DIR:-/var/lib/p2pservice}"
 ENV_FILE="/etc/p2pservice.env"
 SERVICE_FILE="/etc/systemd/system/p2pservice.service"
 REPO_URL="https://github.com/leoworld415/P2PServiceApp.git"
-BRANCH="feat/rust-core"
+RELEASE_BIN_URL="https://github.com/leoworld415/P2PServiceApp/releases/latest/download/p2p-service-linux-x86_64"
+BRANCH="main"
 
 echo "============================================================"
 echo "  P2PServiceApp · Ubuntu 老舊筆電超簡易安裝 (Rust 原生核心)"
@@ -38,7 +39,22 @@ elif [[ -x "${INSTALL_DIR}/p2p-service" ]]; then
 fi
 
 if [[ -z "$BIN_PATH" ]]; then
-  echo "[1/5] 未偵測到預編譯執行檔，準備編譯原生 p2p-service（約需 2~4 分鐘）..."
+  ARCH="$(uname -m)"
+  if [[ "$ARCH" == "x86_64" || "$ARCH" == "amd64" ]] && command -v curl >/dev/null 2>&1; then
+    echo "[1/5] 正在從 GitHub Releases 下載預編譯原生執行檔（約 2.9 MB，免編譯秒裝）..."
+    if curl -fL --retry 2 --connect-timeout 10 "${RELEASE_BIN_URL}" -o /tmp/p2p-service-dl; then
+      chmod 755 /tmp/p2p-service-dl
+      BIN_PATH="/tmp/p2p-service-dl"
+      echo "      預編譯執行檔下載成功！"
+    else
+      rm -f /tmp/p2p-service-dl
+      echo "      [提醒] 無法直接下載預編譯檔，改為本機原始碼編譯..."
+    fi
+  fi
+fi
+
+if [[ -z "$BIN_PATH" ]]; then
+  echo "[1/5] 準備由原始碼編譯原生 p2p-service（約需 2~4 分鐘）..."
   $SUDO apt-get update -qq
   $SUDO apt-get install -y -qq curl git build-essential pkg-config >/dev/null
 

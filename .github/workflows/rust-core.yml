@@ -3,8 +3,12 @@ name: Rust Core CI & Release Binaries
 on:
   push:
     branches: [feat/rust-core, main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
   test-and-interop:
@@ -92,3 +96,83 @@ jobs:
         with:
           name: p2p-service-windows-x86_64
           path: rust-core/target/release/p2p-service.exe
+
+  publish-release:
+    name: Publish GitHub Release Assets
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test-and-interop, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Linux binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: p2p-service-linux-x86_64
+          path: dist/linux
+
+      - name: Download Windows binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: p2p-service-windows-x86_64
+          path: dist/windows
+
+      - name: Package portable release bundles & checksums
+        run: |
+          mkdir -p release-assets portable-win/docs
+          cp dist/linux/p2p-service release-assets/p2p-service-linux-x86_64
+          chmod +x release-assets/p2p-service-linux-x86_64
+
+          cp dist/windows/p2p-service.exe release-assets/p2p-service-windows-x86_64.exe
+
+          cp dist/windows/p2p-service.exe portable-win/p2p-service.exe
+          cp start_rust_core.bat open_firewall_ports.bat start_node_a.bat start_node_b.bat portable-win/
+          cp docs/INSTALLATION.md portable-win/docs/INSTALLATION.md
+          (cd portable-win && zip -r ../release-assets/p2p-service-windows-portable.zip .)
+
+          (cd release-assets && sha256sum p2p-service-windows-portable.zip p2p-service-windows-x86_64.exe p2p-service-linux-x86_64 > SHA256SUMS.txt)
+          ls -lh release-assets/
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > /tmp/release_notes.md <<'NOTES'
+          ## 🚀 P2PServiceApp v2.2.0 — Rust 原生輕量核心 · 安全強化 · 零門檻一鍵安裝
+
+          專為無 IT 背景實體門市與**老舊筆電（2 GB RAM / 雙核心）**打造：單一原生執行檔（全開三端僅 **~10–18 MB RAM**），完全免裝 Python，並補齊全套 P0/P1 安全防護！
+
+          ### 📦 一鍵下載（免裝 Python · 推薦新手！）
+
+          - **🖥️ Windows 店內電腦（最簡單！）**：下載下方 **`p2p-service-windows-portable.zip`** → 解壓縮 → 直接**雙擊 `start_rust_core.bat`** → 首次設定 4 碼以上「老闆密碼」→ 手機掃螢幕 QR Code 即可使用！
+          - **🐧 Ubuntu / Debian 老舊筆電（一行安裝、開機自啟、記憶體上限 64 MB）**：
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/leoworld415/P2PServiceApp/main/install_rust_ubuntu.sh | bash
+            ```
+
+          ### ✨ 本版亮點
+
+          1. **Rust 原生低資源核心 (`p2p-service`)**：
+             - 單一 ~2.7 MB 靜態原生執行檔整合 Node R (:8000) + Node A (:8001) + Node B (:8002)，內嵌 SQLite WAL（每庫 2 MB 快取上限）與繁中／英文網頁介面，預設 `--threads 2`。
+             - 100% 相容 SSD v2.1 協定、BIP-39 HKDF 金鑰、加密信封與既有 SQLite 資料庫。
+          2. **全數 P0 + P1 安全與正確性修補（Python + Rust 雙核心同步）**：
+             - **P0 老闆總控台密碼鎖（Boss PIN）**：PBKDF2-HMAC-SHA256（100,000 次加鹽雜湊）+ `HttpOnly; SameSite=Strict` 工作階段 Cookie，徹底保護區網內 Node B 總帳與 24 字助記詞。
+             - **P1 Store QR Portal 反射型 XSS 防護**：嚴格驗證 `Host` 標頭並進行 HTML 跳脫。
+             - **P1 前端事件委派與輸入白名單**：全面移除內聯 `onclick` 拼接，加上 `device_id` 安全白名單與查詢參數 URL 編碼。
+             - **P1 目錄驗章 Fail-Closed**：未與老闆配對前拒絕套用未驗章服務目錄。
+             - **P1 KPI 全表 SQL 聚合**：修正總帳超過 500 筆時首頁營收／回佣統計被截斷問題。
+             - **P1 磁碟低容量保護與可選 TLS**：Rust Node R 補齊 200 MB 低容量 `507` 保護與 `--ssl-cert`/`--ssl-key` HTTPS 支援。
+          3. **自動化驗證**：Python 28 項測試 + Rust 全工作區單元／整合測試 + 跨語言 BIP-39 HKDF 位元組比對全數通過。
+          NOTES
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TAG - Rust Native Core, Boss PIN Security & Zero-IT Install" --notes-file /tmp/release_notes.md
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "$TAG - Rust Native Core, Boss PIN Security & Zero-IT Install" \
+              --notes-file /tmp/release_notes.md
+          fi

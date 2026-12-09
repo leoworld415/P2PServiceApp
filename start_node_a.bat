@@ -9,6 +9,7 @@ echo ============================================================
 echo.
 
 set "BIN=%~dp0p2p-service.exe"
+if not exist "%BIN%" set "BIN=%~dp0p2p-service-windows-x86_64.exe"
 if not exist "%BIN%" set "BIN=%~dp0rust-core\target\release\p2p-service.exe"
 set "USE_RUST=0"
 if exist "%BIN%" set "USE_RUST=1"

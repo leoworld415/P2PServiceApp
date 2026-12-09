@@ -9,7 +9,7 @@
 **只需要一個 ~2.5 MB 的執行檔，完全不需要安裝 Python，老舊雙核 2 GB 筆電也能流暢跑 24/7！**
 
 ### 🖥️ Windows 店內電腦（3 步驟，免打任何指令）
-1. 前往 GitHub **[Actions → Rust Core CI & Release Binaries](https://github.com/leoworld415/P2PServiceApp/actions/workflows/rust-core.yml)** 下載 `p2p-service-windows-x86_64`，解壓縮後將 `p2p-service.exe` 放進本專案資料夾。
+1. 前往 GitHub **[Releases 最新版本](https://github.com/leoworld415/P2PServiceApp/releases/latest)** 下載 **`p2p-service-windows-portable.zip`** 並解壓縮。
 2. 滑鼠**點兩下 [`start_rust_core.bat`](../start_rust_core.bat)**：
    - 第一次啟動會請您輸入一組 **4 碼以上「老闆密碼（Boss PIN）」**，保護 Node B 總帳與 24 字助記詞不被店內其他人打開。
    - 程式會自動偵測店內電腦區網 IP、完成自動配對，並打開 **「門市掃碼連線首頁」**。
@@ -17,11 +17,11 @@
 
 > **若手機掃碼後顯示無法連線**：對 **[`open_firewall_ports.bat`](../open_firewall_ports.bat)** 點**滑鼠右鍵** → **「以系統管理員身分執行」** 一次，並確認 Windows Wi-Fi 設為「私人網路」。
 
-### 🐧 Ubuntu / Debian 老舊筆電（一行全自動安裝，開機自動常駐）
-在老舊 Ubuntu 筆電打開終端機，貼上這一行按 Enter 即可全自動安裝、設定老闆密碼、開放店內區網防火牆、並註冊開機自動啟動（限制記憶體上限 64 MB）：
+### 🐧 Ubuntu / Debian 老舊筆電（一行全自動安裝，免編譯秒裝，開機自動常駐）
+在老舊 Ubuntu 筆電打開終端機，貼上這一行按 Enter 即可全自動下載原生執行檔、設定老闆密碼、開放店內區網防火牆、並註冊開機自動啟動（限制記憶體上限 64 MB）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/leoworld415/P2PServiceApp/feat/rust-core/install_rust_ubuntu.sh | bash
+curl -fsSL https://raw.githubusercontent.com/leoworld415/P2PServiceApp/main/install_rust_ubuntu.sh | bash
 ```
 （或下載原始碼後執行 `bash install_rust_ubuntu.sh`）
 

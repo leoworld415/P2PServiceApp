@@ -18,7 +18,7 @@ use serde_json::json;
 #[derive(Parser)]
 #[command(
     name = "p2p-service",
-    version = "2.1.0",
+    version = "2.2.0",
     about = "P2PServiceApp SSD v2.1 Native Rust Core (Low-RAM / Old-Hardware Edition)"
 )]
 struct Cli {
