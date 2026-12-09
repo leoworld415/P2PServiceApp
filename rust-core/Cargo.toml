@@ -6,10 +6,11 @@ members = [
     "crates/node-a-core",
     "crates/node-b-core",
     "crates/p2p-service",
+    "crates/p2p-android-jni",
 ]
 
 [workspace.package]
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 license = "MIT"
 

@@ -595,3 +595,86 @@ def test_boss_pin_hash_format():
     assert h.startswith("pbkdf2_sha256$")
     assert node_b_mod.verify_pin("123456", h) is True
     assert node_b_mod.verify_pin("654321", h) is False
+
+
+def test_android_node_r_one_scan_qr_pairing_closed_loop(tmp_path):
+    """Android Node R Kiosk: Boss scans Boss QR -> Therapist scans Therapist QR -> E2E encrypted sync with zero manual copy-paste."""
+    r_settings = node_r_mod.Settings(
+        db_path=str(tmp_path / "android_node_r.db"),
+        enforce_cidr=False,
+        min_free_bytes=0,
+    )
+    r_app = node_r_mod.create_app(r_settings)
+
+    with TestClient(r_app) as r_client:
+        bridge = _TestClientBridgeTransport(r_client)
+        b_settings = node_b_mod.NodeBSettings(
+            db_path=str(tmp_path / "boss_scan.db"),
+            default_relay_url="http://192.168.1.50:8000",
+            http_transport=bridge,
+        )
+        a_settings = node_a_mod.NodeASettings(
+            db_path=str(tmp_path / "therapist_scan.db"),
+            default_device_id="T2001",
+            default_name="技師阿珍",
+            default_relay_url="http://192.168.1.50:8000",
+            http_transport=bridge,
+        )
+        with (
+            TestClient(node_b_mod.create_app(b_settings)) as b_client,
+            TestClient(node_a_mod.create_app(a_settings)) as a_client,
+        ):
+            # 1. Old Android phone Kiosk screen fetches Boss QR
+            kiosk1 = r_client.get("/api/v2/pairing/kiosk-state")
+            assert kiosk1.status_code == 200
+            k1 = kiosk1.json()
+            assert k1["boss_paired"] is False
+            boss_qr_json = k1["boss_qr"]["payload_json"]
+            assert "<svg" in k1["boss_qr"]["qr_svg"]
+
+            # 2. Boss scans Boss QR -> paired with Node R in 1 call!
+            b_pair = b_client.post("/api/node-b/pairing/claim-relay", json={"qr_json": boss_qr_json})
+            assert b_pair.status_code == 200
+            assert b_pair.json()["status"] == "success"
+
+            # Single-use token replay MUST be rejected (409)
+            replay = b_client.post("/api/node-b/pairing/claim-relay", json={"qr_json": boss_qr_json})
+            assert replay.status_code == 409
+
+            # 3. Android Kiosk refreshes -> boss_paired=True, Therapist QR now embeds Boss public keys!
+            k2 = r_client.get("/api/v2/pairing/kiosk-state").json()
+            assert k2["boss_paired"] is True
+            th_qr_json = k2["therapist_qr"]["payload_json"]
+            th_payload = json.loads(th_qr_json)
+            assert len(th_payload["boss_verify_pub_key"]) == 64
+            assert len(th_payload["boss_encrypt_pub_key"]) == 64
+
+            # 4. Therapist scans Therapist QR -> paired with BOTH Node R and Boss in 1 call!
+            a_pair = a_client.post("/api/node-a/pairing/claim-relay", json={"qr_json": th_qr_json})
+            assert a_pair.status_code == 200
+            assert a_pair.json()["boss_paired"] is True
+
+            # 5. Therapist immediately records a service & uploads encrypted envelope to Android Node R
+            rec = a_client.post(
+                "/api/node-a/records",
+                json={
+                    "service_id": "SVC-BODY-60",
+                    "service_name": "全身指壓按摩 (60m)",
+                    "duration_minutes": 60,
+                    "custom_price_cents": 12000,
+                    "customer_confirmed": True,
+                },
+            )
+            assert rec.status_code == 200
+            up = a_client.post("/api/node-a/sync").json()
+            assert up["uploaded"] == 1
+            assert up["errors"] == []
+
+            # 6. Boss hits Sync -> auto-imports QR-paired therapist AND decrypts/audits/purges the record!
+            b_sync = b_client.post("/api/node-b/sync").json()
+            assert b_sync["ingested"] == 1
+            assert b_sync["purged"] == 1
+            assert b_sync["rejected"] == 0
+            b_state = b_client.get("/api/node-b/state").json()
+            assert b_state["summary"]["total_revenue_cents"] == 12000
+            assert any(t["device_id"] == "T2001" for t in b_state["therapists"])

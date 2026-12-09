@@ -191,6 +191,18 @@
 
       <!-- TAB 4: DEVICES & PAIRING -->
       <section id="tab-devices" class="tab-panel">
+        <div class="card" style="margin-bottom:16px;border-left:4px solid #16a34a;">
+          <h2>📷 掃描舊 Android 手機 (Node R) 老闆 QR 一鍵配對</h2>
+          <p class="hint-text">直接對準店內舊 Android 手機螢幕上的「老闆配對 QR」，免輸入 IP 與 CLI 指令即可完成零信任綁定！之後技師掃碼配對完，按右上角「拉取密文並稽核」就會自動匯入技師清單。</p>
+          <div class="btn-row" style="margin-bottom:8px;">
+            <button type="button" id="bossScanRelayQrBtn" class="btn btn-primary btn-sm">📷 開啟相機掃描老闆 QR</button>
+            <button type="button" id="bossStopScanBtn" class="btn btn-ghost btn-sm hidden">關閉相機</button>
+          </div>
+          <video id="bossRelayQrVideo" class="hidden" playsinline style="width:100%;max-height:240px;border-radius:10px;background:#000;margin-bottom:8px;"></video>
+          <textarea id="bossRelayPairInput" rows="2" class="mono-textarea" placeholder='掃碼自動填入，或貼上 Node R 老闆配對碼 JSON...'></textarea>
+          <button type="button" id="bossClaimRelayPairBtn" class="btn btn-primary btn-sm" style="margin-top:6px;">✅ 立即綁定 Android Node R</button>
+        </div>
+
         <div class="two-col">
           <div class="card">
             <h2 data-i18n="bossPairingTitle">1. 老闆端配對碼（供技師 Node A 匯入）</h2>

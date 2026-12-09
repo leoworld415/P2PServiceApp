@@ -3,16 +3,18 @@
 > **Zero-Trust Closed-Loop Edge-Relay Service Management System (`SSD v2.1`)**  
 > 離線優先、零雲端成本的單店回佣與帳務系統：以店內電腦 **Node R** 作為盲遞中繼，串聯 **Node A（技師端網站）** 與 **Node B（老闆總控台）**，完成端到端加密記帳、雜湊鏈防弊稽核、個人加密結算對帳、即時裝置撤銷與零知識災難復原。
 
-[![Release](https://img.shields.io/badge/release-v2.2.0-0f766e?style=flat-square)](https://github.com/leoworld415/P2PServiceApp/releases/tag/v2.2.0)
+[![Release](https://img.shields.io/badge/release-v2.3.0-0f766e?style=flat-square)](https://github.com/leoworld415/P2PServiceApp/releases/tag/v2.3.0)
 [![Spec](https://img.shields.io/badge/spec-SSD%20v2.1-1e40af?style=flat-square)](docs/SSD_v2.1.md)
+[![Android APK](https://img.shields.io/badge/Android%20Node%20R-APK%205.5%20MB-16a34a?style=flat-square)](android-node-r/README.md)
 [![Rust Core](https://img.shields.io/badge/Rust%20Core-~15%20MB%20RAM-ea580c?style=flat-square)](rust-core/README.md)
 [![Install Guide](https://img.shields.io/badge/docs-Installation%20Guide-0284c7?style=flat-square)](docs/INSTALLATION.md)
-[![UI](https://img.shields.io/badge/UI-%E7%B9%81%E9%AB%94%E4%B8%AD%E6%96%87%20%2F%20English-059669?style=flat-square)](#三端介面與核心能力)
-[![Tests](https://img.shields.io/badge/tests-Python%2028%20%2B%20Rust%20CI%20passed-16a34a?style=flat-square)](#installation-guide超簡易安裝--免裝-python-3-分鐘上手)
+[![Tests](https://img.shields.io/badge/tests-Python%2029%20%2B%20Rust%20%2B%20Android%20CI-16a34a?style=flat-square)](#installation-guide超簡易安裝--免裝-python-3-分鐘上手)
 
 ---
 
-> **⚡ v2.2.0 正式內建 Rust 原生輕量核心（[`rust-core/`](rust-core/README.md)）+ 老闆密碼保護（Boss PIN）**：單一 ~2.7 MB 原生執行檔同時運行 Node R / Node A / Node B（全開僅 **~10–18 MB RAM**、免裝 Python、老舊 2 GB 筆電輕鬆跑 24/7），並與 Python 版 100% 協定與資料庫相容！
+> **📱 v2.3.0 正式支援「舊 Android 手機變身 Node R 掃碼配對站」**：把抽屜裡的舊 Android 7.0+ 手機安裝 **[`P2PServiceApp-NodeR-Android.apk`](https://github.com/leoworld415/P2PServiceApp/releases/latest)**，螢幕立刻變身門市 QR 配對立牌 — **老闆與技師各掃一次手機上的 QR Code 就完成零信任配對！** 詳見 [`android-node-r/README.md`](android-node-r/README.md)。
+>
+> **⚡ 同時內建全平台 Rust 原生輕量核心（[`rust-core/`](rust-core/README.md)）+ 老闆密碼保護（Boss PIN）**：支援 Windows 懶人包（`p2p-service-windows-portable.zip`）與 Ubuntu 老舊筆電一行安裝，全開僅 **~10–18 MB RAM**、免裝 Python！
 
 ## 五大閉環現況（SSD v2.1 全數落地）
 
@@ -80,7 +82,12 @@ flowchart LR
 
 > 無 IT 背景也能直接上手！詳細圖文步驟、多電腦安裝與防火牆開埠 Q&A 請參閱 **[完整安裝指南 `docs/INSTALLATION.md`](docs/INSTALLATION.md)**。
 
-### ⚡ 方案 A（最簡單 · 強烈推薦）：Rust 單檔免裝版（免裝 Python · 老機省資源）
+### 📱 方案 0（最省錢 · 零電腦！）：用抽屜裡的舊 Android 手機當 Node R 掃碼配對站
+
+1. 在舊 Android 7.0+ 手機前往 **[Releases 最新版本](https://github.com/leoworld415/P2PServiceApp/releases/latest)** 下載並安裝 **`P2PServiceApp-NodeR-Android.apk`**（5.5 MB），插上充電器、連上店內 Wi-Fi。
+2. 打開 App，舊手機螢幕立即顯示 **「👔 老闆配對 QR」** 與 **「💆 技師配對 QR」** —— 老闆與技師各掃一次就完成零信任配對（或切換右上角「單機全開模式」，手機免裝 App 掃碼直開網頁）！詳見 [`android-node-r/README.md`](android-node-r/README.md)。
+
+### ⚡ 方案 A（店內電腦最簡單）：Rust 單檔免裝版（免裝 Python · 老機省資源）
 
 - **🖥️ Windows 店內電腦（3 步驟免打指令）**：
   1. 前往 **[Releases 最新版本](https://github.com/leoworld415/P2PServiceApp/releases/latest)** 下載 **`p2p-service-windows-portable.zip`** 並解壓縮。

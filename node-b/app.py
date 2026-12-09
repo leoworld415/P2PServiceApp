@@ -538,6 +538,13 @@ class SetPinRequest(BaseModel):
     current_pin: str | None = None
 
 
+class ClaimRelayPairingRequest(BaseModel):
+    qr_json: str | None = None
+    relay_url: str | None = None
+    pair_token: str | None = None
+    relay_verify_pub_key: str | None = None
+
+
 def create_app(settings: NodeBSettings | None = None) -> FastAPI:
     settings = settings or NodeBSettings()
 
@@ -784,6 +791,69 @@ def create_app(settings: NodeBSettings | None = None) -> FastAPI:
                 _set_cfg(conn, "boss_device_id", req.boss_device_id.strip())
         return {"status": "success"}
 
+    @app.post("/api/node-b/pairing/claim-relay")
+    def boss_claim_relay_pairing(req: ClaimRelayPairingRequest, request: Request) -> dict[str, Any]:
+        """One-scan QR pairing for Boss against Android / LAN Node R Kiosk."""
+        current: NodeBSettings = request.app.state.settings
+        relay_url = (req.relay_url or "").strip().rstrip("/")
+        pair_token = (req.pair_token or "").strip()
+        qr_relay_pub = (req.relay_verify_pub_key or "").strip().lower()
+
+        if req.qr_json:
+            try:
+                parsed = json.loads(req.qr_json)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="Invalid pairing QR JSON") from exc
+            if not isinstance(parsed, dict):
+                raise HTTPException(status_code=400, detail="Pairing QR must be a JSON object")
+            if parsed.get("role") and str(parsed["role"]).upper() != "BOSS":
+                raise HTTPException(status_code=400, detail="This QR is for Therapist, please scan the Boss QR")
+            relay_url = str(parsed.get("relay_url") or relay_url).strip().rstrip("/")
+            pair_token = str(parsed.get("pair_token") or pair_token).strip()
+            qr_relay_pub = str(parsed.get("relay_verify_pub_key") or qr_relay_pub).strip().lower()
+
+        if not relay_url or not pair_token:
+            raise HTTPException(status_code=400, detail="relay_url and pair_token are required")
+
+        with connect(current.db_path) as conn:
+            boss_id = _get_cfg(conn, "boss_device_id")
+            shop_name = _get_cfg(conn, "shop_name")
+            v_pub = _get_cfg(conn, "verify_pub_hex")
+            e_pub = _get_cfg(conn, "encrypt_pub_hex")
+
+        try:
+            with _make_client(current) as client:
+                resp = client.post(
+                    f"{relay_url}/api/v2/pairing/claim",
+                    json={
+                        "pair_token": pair_token,
+                        "device_id": boss_id,
+                        "display_name": shop_name,
+                        "verify_pub_key": v_pub,
+                        "encrypt_pub_key": e_pub,
+                    },
+                )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Cannot reach Node R: {exc}") from exc
+
+        if resp.status_code != 200:
+            raise HTTPException(
+                status_code=resp.status_code,
+                detail=f"Node R rejected pairing: {resp.text}",
+            )
+        data = resp.json()
+        relay_pub = (data.get("relay_verify_pub_key") or qr_relay_pub or "").strip().lower()
+        with connect(current.db_path) as conn:
+            _set_cfg(conn, "relay_url", relay_url)
+            if relay_pub:
+                _set_cfg(conn, "relay_verify_pub_key", relay_pub)
+        return {
+            "status": "success",
+            "relay_url": relay_url,
+            "boss_device_id": boss_id,
+            "relay_verify_pub_key": relay_pub,
+        }
+
     # ------------------------------------------------------------------
     # Phase 0: Device Whitelist & Revocation
     # ------------------------------------------------------------------
@@ -958,6 +1028,40 @@ def create_app(settings: NodeBSettings | None = None) -> FastAPI:
                             report["warnings"].append("Node R relay_verify_pub_key changed!")
                 except Exception as exc:
                     raise HTTPException(status_code=502, detail=f"Cannot reach Node R: {exc}") from exc
+
+                # 1b. Auto-sync any QR-paired therapists registered on Node R
+                try:
+                    d_resp = _signed_relay_request(client, conn, "GET", "/api/v2/admin/devices")
+                    if d_resp.status_code == 200:
+                        for dev in d_resp.json().get("devices") or []:
+                            if (
+                                str(dev.get("role", "")).upper() == "THERAPIST"
+                                and SAFE_ID_RE.match(str(dev.get("device_id", "")))
+                                and len(str(dev.get("verify_pub_key", ""))) == 64
+                            ):
+                                conn.execute(
+                                    """
+                                    INSERT INTO therapist_chain_state (
+                                        device_id, therapist_name, verify_pub_key, encrypt_pub_key, status
+                                    )
+                                    VALUES (?, ?, ?, ?, ?)
+                                    ON CONFLICT(device_id) DO UPDATE SET
+                                        therapist_name = CASE WHEN excluded.therapist_name != '' THEN excluded.therapist_name ELSE therapist_chain_state.therapist_name END,
+                                        verify_pub_key = excluded.verify_pub_key,
+                                        encrypt_pub_key = CASE WHEN excluded.encrypt_pub_key != '' THEN excluded.encrypt_pub_key ELSE therapist_chain_state.encrypt_pub_key END,
+                                        status = excluded.status,
+                                        updated_at = CURRENT_TIMESTAMP
+                                    """,
+                                    (
+                                        dev["device_id"],
+                                        dev.get("display_name") or dev["device_id"],
+                                        str(dev["verify_pub_key"]).lower(),
+                                        str(dev.get("encrypt_pub_key") or "").lower(),
+                                        str(dev.get("status") or "ACTIVE").upper(),
+                                    ),
+                                )
+                except Exception:
+                    pass
 
                 # 2. Fetch paginated ciphertexts
                 all_items: list[dict[str, Any]] = []

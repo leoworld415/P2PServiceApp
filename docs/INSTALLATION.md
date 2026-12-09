@@ -4,6 +4,15 @@
 
 ---
 
+## 📱 方案 0（免電腦 · 零硬體成本）：舊 Android 手機變身 Node R 掃碼配對站
+
+家裡或抽屜有淘汰的 **舊 Android 手機（Android 7.0+ 即可）**？插上充電器、連上店內 Wi-Fi，30 秒變身 24/7 門市掃碼配對立牌：
+1. 在舊 Android 手機前往 GitHub **[Releases 最新版本](https://github.com/leoworld415/P2PServiceApp/releases/latest)** 下載並安裝 **`P2PServiceApp-NodeR-Android.apk`**。
+2. 打開 App，舊手機螢幕立即顯示 **「👔 老闆配對 QR」** 與 **「💆 技師配對 QR」** —— 老闆與技師分別掃描螢幕上的 QR Code 即可完成配對！（也可點右上角切換「單機全開免裝模式」，員工與老闆手機連 App 都不用裝！）
+3. 詳細操作說明請見 [`android-node-r/README.md`](../android-node-r/README.md)。
+
+---
+
 ## ⚡ 方案 A（最簡單 · 強烈推薦）：Rust 單檔免裝版（免裝 Python · 適合老舊電腦）
 
 **只需要一個 ~2.5 MB 的執行檔，完全不需要安裝 Python，老舊雙核 2 GB 筆電也能流暢跑 24/7！**

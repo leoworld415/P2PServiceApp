@@ -1,0 +1,17 @@
+[package]
+name = "p2p-android-jni"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "p2p_android_jni"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21"
+node-a-core = { path = "../node-a-core" }
+node-b-core = { path = "../node-b-core" }
+node-r-core = { path = "../node-r-core" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync"] }
+tracing = "0.1"

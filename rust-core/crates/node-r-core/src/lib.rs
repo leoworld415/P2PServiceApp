@@ -20,8 +20,9 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use ipnet::IpNet;
 use p2p_crypto::{
-    canonical_request_message, ed25519_verify_hex, generate_ed25519_keypair, make_qr_svg,
-    sha256_hex, sign_relay_receipt, validate_ed25519_pub_hex, validate_x25519_pub_hex,
+    canonical_request_message, ed25519_verify_hex, generate_ed25519_keypair,
+    generate_pairing_token, is_safe_id, make_qr_svg, sha256_hex, sign_relay_receipt,
+    validate_ed25519_pub_hex, validate_x25519_pub_hex,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
@@ -59,6 +60,9 @@ pub struct NodeRSettings {
     pub ssl_key: Option<String>,
     pub node_a_port: u16,
     pub node_b_port: u16,
+    pub lan_ip_override: Option<String>,
+    pub kiosk_mode: String,
+    pub pairing_token_ttl_sec: i64,
 }
 
 impl Default for NodeRSettings {
@@ -100,6 +104,9 @@ impl NodeRSettings {
             ssl_key: std::env::var("NODE_R_SSL_KEY").ok().filter(|v| !v.is_empty()),
             node_a_port: env_u16("NODE_A_PORT", 8001),
             node_b_port: env_u16("NODE_B_PORT", 8002),
+            lan_ip_override: std::env::var("NODE_R_LAN_IP").ok().filter(|v| !v.trim().is_empty()),
+            kiosk_mode: env_str("NODE_R_KIOSK_MODE", "relay"),
+            pairing_token_ttl_sec: env_i64("NODE_R_PAIR_TTL", 300),
         }
     }
 }
@@ -311,6 +318,13 @@ pub fn init_db(db_path: &str) -> rusqlite::Result<()> {
             encrypted_receipt BLOB NOT NULL,
             boss_signature TEXT NOT NULL,
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS pairing_tokens (
+            token TEXT PRIMARY KEY,
+            role TEXT NOT NULL,
+            expires_at INTEGER NOT NULL,
+            used_at INTEGER,
+            claimed_by TEXT
         );",
     )?;
     ensure_column(&conn, "device_registry", "encrypt_pub_key", "TEXT NOT NULL DEFAULT ''")?;
@@ -1465,6 +1479,632 @@ async fn admin_upsert_device(
     .into_response()
 }
 
+#[derive(Deserialize)]
+struct MintTokenReq {
+    role: String,
+    #[serde(default)]
+    ttl_sec: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct ClaimPairingReq {
+    pair_token: String,
+    device_id: String,
+    #[serde(default)]
+    display_name: String,
+    verify_pub_key: String,
+    #[serde(default)]
+    encrypt_pub_key: String,
+}
+
+fn is_loopback_peer(settings: &NodeRSettings, ext: &axum::http::Extensions) -> bool {
+    if let Some(ConnectInfo(addr)) = ext.get::<ConnectInfo<SocketAddr>>() {
+        let ip: IpAddr = match addr.ip() {
+            IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(IpAddr::V4)
+                .unwrap_or(IpAddr::V6(v6)),
+            v4 => v4,
+        };
+        return ip.is_loopback();
+    }
+    // In unit tests using tower::ServiceExt::oneshot without ConnectInfo
+    !settings.enforce_cidr
+}
+
+fn effective_lan_ip(settings: &NodeRSettings, headers: &HeaderMap) -> String {
+    if let Some(ref forced) = settings.lan_ip_override {
+        let trimmed = forced.trim();
+        if is_valid_host_token(trimmed) {
+            return trimmed.to_string();
+        }
+    }
+    let host_hdr = header_str(headers, "host").unwrap_or("");
+    let host_only = host_hdr.split(':').next().unwrap_or("").trim();
+    if is_valid_host_token(host_only)
+        && !matches!(host_only, "127.0.0.1" | "localhost" | "0.0.0.0" | "::1")
+    {
+        host_only.to_string()
+    } else {
+        detect_lan_ip()
+    }
+}
+
+fn get_or_mint_active_token(
+    conn: &Connection,
+    role: &str,
+    ttl_sec: i64,
+    force_new: bool,
+) -> rusqlite::Result<(String, i64)> {
+    let now = unix_now();
+    let _ = conn.execute(
+        "DELETE FROM pairing_tokens WHERE expires_at < ?1 OR (used_at IS NOT NULL AND used_at < ?2)",
+        params![now - 3600, now - 3600],
+    );
+    if !force_new {
+        let existing: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT token, expires_at FROM pairing_tokens
+                 WHERE role = ?1 AND used_at IS NULL AND expires_at > ?2
+                 ORDER BY expires_at DESC LIMIT 1",
+                params![role, now + 30],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((tok, exp)) = existing {
+            return Ok((tok, exp));
+        }
+    } else {
+        // Invalidate previous unused tokens for this role when rotating
+        let _ = conn.execute(
+            "DELETE FROM pairing_tokens WHERE role = ?1 AND used_at IS NULL",
+            params![role],
+        );
+    }
+    let token = generate_pairing_token();
+    let expires_at = now + ttl_sec.clamp(60, 1800);
+    conn.execute(
+        "INSERT INTO pairing_tokens (token, role, expires_at) VALUES (?1, ?2, ?3)",
+        params![token, role, expires_at],
+    )?;
+    Ok((token, expires_at))
+}
+
+fn active_boss_pubkeys(conn: &Connection) -> Option<(String, String, String, String)> {
+    conn.query_row(
+        "SELECT device_id, display_name, verify_pub_key, encrypt_pub_key
+         FROM device_registry WHERE role = 'BOSS' AND status = 'ACTIVE'
+         ORDER BY updated_at DESC LIMIT 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+fn build_pair_qr_bundle(
+    role: &str,
+    relay_url: &str,
+    relay_pub: &str,
+    token: &str,
+    expires_at: i64,
+    boss: Option<&(String, String, String, String)>,
+) -> Value {
+    let mut payload = json!({
+        "type": "P2PServiceApp-Relay-Pair-v2.1",
+        "role": role,
+        "relay_url": relay_url,
+        "relay_verify_pub_key": relay_pub,
+        "pair_token": token,
+    });
+    if role == "THERAPIST" {
+        if let Some((b_id, b_name, b_vp, b_ep)) = boss {
+            payload["boss_device_id"] = json!(b_id);
+            payload["shop_name"] = json!(b_name);
+            payload["boss_verify_pub_key"] = json!(b_vp);
+            payload["boss_encrypt_pub_key"] = json!(b_ep);
+        }
+    }
+    let payload_str = serde_json::to_string(&payload).unwrap_or_default();
+    let svg = make_qr_svg(&payload_str);
+    let now = unix_now();
+    json!({
+        "role": role,
+        "token": token,
+        "expires_at": expires_at,
+        "remaining_sec": (expires_at - now).max(0),
+        "payload_json": payload_str,
+        "qr_svg": svg,
+    })
+}
+
+async fn android_kiosk_page(
+    State(settings): State<Arc<NodeRSettings>>,
+    ext: axum::http::Extensions,
+) -> Response {
+    if !is_loopback_peer(&settings, &ext) {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "Kiosk QR pairing screen can only be opened locally on the Node R device",
+        );
+    }
+    Html(ANDROID_KIOSK_HTML).into_response()
+}
+
+async fn kiosk_state(
+    State(settings): State<Arc<NodeRSettings>>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    if !is_loopback_peer(&settings, &ext) {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "Kiosk state can only be read locally on the Node R device",
+        );
+    }
+    let conn = match open_conn(&settings.db_path) {
+        Ok(c) => c,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let (_, relay_pub) = match ensure_relay_identity(&conn) {
+        Ok(id) => id,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let host_ip = effective_lan_ip(&settings, &headers);
+    let scheme = if settings.ssl_cert.is_some() && settings.ssl_key.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    let relay_url = format!("{scheme}://{host_ip}:{}", settings.port);
+    let node_a_url = format!("http://{host_ip}:{}", settings.node_a_port);
+    let node_b_url = format!("http://{host_ip}:{}", settings.node_b_port);
+
+    let boss = active_boss_pubkeys(&conn);
+    let (boss_tok, boss_exp) =
+        match get_or_mint_active_token(&conn, "BOSS", settings.pairing_token_ttl_sec, false) {
+            Ok(v) => v,
+            Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+    let (th_tok, th_exp) =
+        match get_or_mint_active_token(&conn, "THERAPIST", settings.pairing_token_ttl_sec, false) {
+            Ok(v) => v,
+            Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+
+    let mut stmt = match conn.prepare(
+        "SELECT device_id, role, display_name, status, updated_at
+         FROM device_registry ORDER BY role ASC, updated_at DESC",
+    ) {
+        Ok(s) => s,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let devices: Vec<Value> = stmt
+        .query_map([], |r| {
+            Ok(json!({
+                "device_id": r.get::<_, String>(0)?,
+                "role": r.get::<_, String>(1)?,
+                "display_name": r.get::<_, String>(2)?,
+                "status": r.get::<_, String>(3)?,
+                "updated_at": r.get::<_, String>(4)?,
+            }))
+        })
+        .ok()
+        .map(|rows| rows.filter_map(|x| x.ok()).collect())
+        .unwrap_or_default();
+
+    let boss_qr = build_pair_qr_bundle("BOSS", &relay_url, &relay_pub, &boss_tok, boss_exp, boss.as_ref());
+    let therapist_qr = build_pair_qr_bundle(
+        "THERAPIST",
+        &relay_url,
+        &relay_pub,
+        &th_tok,
+        th_exp,
+        boss.as_ref(),
+    );
+
+    Json(json!({
+        "status": "ok",
+        "lan_ip": host_ip,
+        "relay_url": relay_url,
+        "relay_verify_pub_key": relay_pub,
+        "kiosk_mode": settings.kiosk_mode,
+        "boss_paired": boss.is_some(),
+        "boss_info": boss.as_ref().map(|(id, nm, _, _)| json!({"device_id": id, "display_name": nm})),
+        "devices": devices,
+        "boss_qr": boss_qr,
+        "therapist_qr": therapist_qr,
+        "web_portal": {
+            "node_a_url": node_a_url,
+            "node_a_qr_svg": make_qr_svg(&node_a_url),
+            "node_b_url": node_b_url,
+            "node_b_qr_svg": make_qr_svg(&node_b_url),
+        }
+    }))
+    .into_response()
+}
+
+async fn mint_pairing_token(
+    State(settings): State<Arc<NodeRSettings>>,
+    method: Method,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let is_local = is_loopback_peer(&settings, &ext);
+    if !is_local {
+        if let Err(resp) = authenticate_request(
+            &settings,
+            &method,
+            "/api/v2/pairing/tokens",
+            &headers,
+            &raw_body,
+            "BOSS",
+        ) {
+            return resp;
+        }
+    }
+    let req: MintTokenReq = match serde_json::from_slice(&raw_body) {
+        Ok(r) => r,
+        Err(e) => return json_err(StatusCode::UNPROCESSABLE_ENTITY, format!("invalid json: {e}")),
+    };
+    let role_up = req.role.trim().to_ascii_uppercase();
+    if role_up != "BOSS" && role_up != "THERAPIST" {
+        return json_err(StatusCode::BAD_REQUEST, "role must be BOSS or THERAPIST");
+    }
+    let conn = match open_conn(&settings.db_path) {
+        Ok(c) => c,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let (_, relay_pub) = match ensure_relay_identity(&conn) {
+        Ok(id) => id,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let ttl = req.ttl_sec.unwrap_or(settings.pairing_token_ttl_sec);
+    let (tok, exp) = match get_or_mint_active_token(&conn, &role_up, ttl, true) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let host_ip = effective_lan_ip(&settings, &headers);
+    let scheme = if settings.ssl_cert.is_some() && settings.ssl_key.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    let relay_url = format!("{scheme}://{host_ip}:{}", settings.port);
+    let boss = active_boss_pubkeys(&conn);
+    let bundle = build_pair_qr_bundle(&role_up, &relay_url, &relay_pub, &tok, exp, boss.as_ref());
+    Json(json!({ "status": "success", "qr": bundle })).into_response()
+}
+
+async fn claim_pairing_token(
+    State(settings): State<Arc<NodeRSettings>>,
+    Json(req): Json<ClaimPairingReq>,
+) -> Response {
+    let tok = req.pair_token.trim();
+    if tok.len() < 16 || tok.len() > 128 {
+        return json_err(StatusCode::UNAUTHORIZED, "invalid pairing token");
+    }
+    let dev_id = req.device_id.trim();
+    if !is_safe_id(dev_id) {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "device_id may only contain letters, digits, '.', '_', '-' (1-64 chars)",
+        );
+    }
+    let v_hex = match validate_ed25519_pub_hex(&req.verify_pub_key) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let e_hex = match validate_x25519_pub_hex(&req.encrypt_pub_key) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+
+    let conn = match open_conn(&settings.db_path) {
+        Ok(c) => c,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let (_, relay_pub) = match ensure_relay_identity(&conn) {
+        Ok(id) => id,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    if let Err(e) = conn.execute_batch("BEGIN IMMEDIATE") {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    let now = unix_now();
+    let row: Option<(String, i64, Option<i64>)> = conn
+        .query_row(
+            "SELECT role, expires_at, used_at FROM pairing_tokens WHERE token = ?1",
+            params![tok],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .unwrap_or(None);
+
+    let Some((role, expires_at, used_at)) = row else {
+        let _ = conn.execute_batch("ROLLBACK");
+        return json_err(StatusCode::UNAUTHORIZED, "pairing token not found");
+    };
+    if used_at.is_some() {
+        let _ = conn.execute_batch("ROLLBACK");
+        return json_err(StatusCode::CONFLICT, "pairing token already used");
+    }
+    if expires_at < now {
+        let _ = conn.execute_batch("ROLLBACK");
+        return json_err(StatusCode::UNAUTHORIZED, "pairing token expired");
+    }
+
+    if let Err(e) = conn.execute(
+        "INSERT INTO device_registry (
+            device_id, role, verify_pub_key, encrypt_pub_key, display_name, status, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 'ACTIVE', CURRENT_TIMESTAMP)
+         ON CONFLICT(device_id) DO UPDATE SET
+            role = excluded.role,
+            verify_pub_key = excluded.verify_pub_key,
+            encrypt_pub_key = excluded.encrypt_pub_key,
+            display_name = excluded.display_name,
+            status = 'ACTIVE',
+            updated_at = CURRENT_TIMESTAMP",
+        params![dev_id, role, v_hex, e_hex, req.display_name.trim()],
+    ) {
+        let _ = conn.execute_batch("ROLLBACK");
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    let _ = conn.execute(
+        "UPDATE pairing_tokens SET used_at = ?1, claimed_by = ?2 WHERE token = ?3",
+        params![now, dev_id, tok],
+    );
+    let _ = conn.execute_batch("COMMIT");
+
+    let boss = active_boss_pubkeys(&conn);
+    Json(json!({
+        "status": "success",
+        "role": role,
+        "device_id": dev_id,
+        "relay_verify_pub_key": relay_pub,
+        "boss_device_id": boss.as_ref().map(|b| b.0.clone()).unwrap_or_default(),
+        "shop_name": boss.as_ref().map(|b| b.1.clone()).unwrap_or_default(),
+        "boss_verify_pub_key": boss.as_ref().map(|b| b.2.clone()).unwrap_or_default(),
+        "boss_encrypt_pub_key": boss.as_ref().map(|b| b.3.clone()).unwrap_or_default(),
+    }))
+    .into_response()
+}
+
+const ANDROID_KIOSK_HTML: &str = r#"<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+<title>P2PServiceApp · Android Node R 掃碼配對站</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Noto Sans TC", sans-serif; background: #0f172a; color: #f8fafc; }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 14px 14px 36px; }
+  .top { background: linear-gradient(135deg, #0f766e 0%, #1e3a8a 100%); border-radius: 16px; padding: 16px 18px; margin-bottom: 14px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+  .top h1 { margin: 0 0 4px; font-size: 1.2rem; }
+  .sub { margin: 0; font-size: 0.85rem; opacity: 0.9; }
+  .ip-badge { background: rgba(255,255,255,0.18); padding: 6px 12px; border-radius: 999px; font-family: monospace; font-size: 0.9rem; font-weight: 700; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 14px; }
+  .tab { flex: 1; padding: 11px 12px; border: 1px solid #334155; background: #1e293b; color: #cbd5e1; border-radius: 12px; font-weight: 700; font-size: 0.92rem; cursor: pointer; }
+  .tab.active { background: #0f766e; color: #fff; border-color: #14b8a6; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; }
+  .card { background: #1e293b; border: 1px solid #334155; border-radius: 16px; padding: 16px; text-align: center; }
+  .card.boss { border-top: 4px solid #22c55e; }
+  .card.therapist { border-top: 4px solid #14b8a6; }
+  .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 700; margin-bottom: 6px; }
+  .badge-boss { background: #14532d; color: #86efac; }
+  .badge-th { background: #134e4a; color: #5eead4; }
+  .badge-warn { background: #78350f; color: #fde68a; }
+  .card h2 { margin: 4px 0 4px; font-size: 1.1rem; }
+  .hint { margin: 0 0 10px; font-size: 0.83rem; color: #94a3b8; }
+  .qr-box { background: #fff; border-radius: 14px; padding: 14px; display: inline-flex; justify-content: center; align-items: center; margin: 4px auto 10px; min-width: 220px; min-height: 220px; }
+  .qr-box svg { width: 220px; height: 220px; display: block; }
+  .timer { font-family: monospace; font-size: 0.84rem; color: #94a3b8; margin-bottom: 10px; }
+  .btn-row { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
+  .btn { border: none; border-radius: 10px; padding: 9px 14px; font-weight: 700; font-size: 0.86rem; cursor: pointer; background: #0f766e; color: #fff; }
+  .btn-sec { background: #334155; color: #e2e8f0; }
+  .devices { background: #1e293b; border: 1px solid #334155; border-radius: 14px; padding: 14px; margin-top: 14px; }
+  .devices h3 { margin: 0 0 8px; font-size: 0.95rem; color: #cbd5e1; }
+  .chip-list { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip { background: #0f172a; border: 1px solid #334155; border-radius: 999px; padding: 5px 12px; font-size: 0.82rem; }
+  .chip.ok { border-color: #22c55e; color: #86efac; }
+  .toast { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); background: #16a34a; color: #fff; padding: 12px 22px; border-radius: 12px; font-weight: 700; box-shadow: 0 10px 28px rgba(0,0,0,0.45); display: none; z-index: 999; }
+  .hidden { display: none !important; }
+  .url-txt { font-family: monospace; font-size: 0.84rem; color: #5eead4; word-break: break-all; margin: 6px 0 10px; }
+</style>
+</head>
+<body>
+<div id="toast" class="toast"></div>
+<div class="wrap">
+  <div class="top">
+    <div>
+      <h1>📱 Node R 門市掃碼配對站 (Android Blind Relay)</h1>
+      <p class="sub">零信任盲遞中繼 · 本機不存任何解密私鑰 · 老闆與技師掃碼即配對</p>
+    </div>
+    <div id="ipBadge" class="ip-badge">偵測區網 IP 中...</div>
+  </div>
+
+  <div class="tabs">
+    <button id="tabPair" class="tab active" type="button">📷 獨立手機掃碼配對（真零信任）</button>
+    <button id="tabWeb" class="tab" type="button">🌐 免裝 App 網頁掃碼（單機全開）</button>
+  </div>
+
+  <div id="panePair" class="grid">
+    <div class="card boss">
+      <div id="bossStatusBadge" class="badge badge-boss">步驟 1 · 老闆配對 QR</div>
+      <h2>👔 老闆手機掃這裡 (Node B)</h2>
+      <p class="hint">老闆在 Node B「裝置與配對」掃描此碼，立即綁定中繼白名單</p>
+      <div id="bossQrBox" class="qr-box">載入中...</div>
+      <div id="bossTimer" class="timer">有效倒數：--:--</div>
+      <div class="btn-row">
+        <button id="btnRotBoss" class="btn" type="button">🔄 換新老闆 QR</button>
+        <button id="btnCopyBoss" class="btn btn-sec" type="button">📋 複製配對碼</button>
+      </div>
+    </div>
+
+    <div class="card therapist">
+      <div id="thStatusBadge" class="badge badge-th">步驟 2 · 技師配對 QR</div>
+      <h2>💆 技師手機掃這裡 (Node A)</h2>
+      <p id="thHint" class="hint">技師在 Node A「裝置配對」掃描此碼，自動帶入中繼與老闆公鑰</p>
+      <div id="thQrBox" class="qr-box">載入中...</div>
+      <div id="thTimer" class="timer">有效倒數：--:--</div>
+      <div class="btn-row">
+        <button id="btnRotTh" class="btn" type="button">🔄 換新技師 QR</button>
+        <button id="btnCopyTh" class="btn btn-sec" type="button">📋 複製配對碼</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="paneWeb" class="grid hidden">
+    <div class="card boss">
+      <div class="badge badge-boss">免裝 App · 老闆網頁</div>
+      <h2>👔 老闆總控台 (Node B)</h2>
+      <p class="hint">手機連上同一個 Wi-Fi 後，直接用相機掃描開啟並輸入老闆密碼</p>
+      <div id="webBossQr" class="qr-box">載入中...</div>
+      <div id="webBossUrl" class="url-txt"></div>
+    </div>
+    <div class="card therapist">
+      <div class="badge badge-th">免裝 App · 技師網頁</div>
+      <h2>💆 技師工作台 (Node A)</h2>
+      <p class="hint">手機連上同一個 Wi-Fi 後，直接用相機掃描即可記帳對帳</p>
+      <div id="webThQr" class="qr-box">載入中...</div>
+      <div id="webThUrl" class="url-txt"></div>
+    </div>
+  </div>
+
+  <div class="devices">
+    <h3>已配對門市裝置（<span id="devCount">0</span> 台）</h3>
+    <div id="devList" class="chip-list"><span class="chip">尚未配對任何裝置，請先讓老闆掃描左側 QR Code</span></div>
+  </div>
+</div>
+
+<script>
+let lastState = null;
+let lastDeviceIds = new Set();
+
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.display = "block";
+  clearTimeout(window._tmo);
+  window._tmo = setTimeout(() => { el.style.display = "none"; }, 3500);
+}
+
+function fmtSec(s) {
+  const m = Math.floor(s / 60);
+  const r = Math.max(0, s % 60);
+  return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+}
+
+function esc(s) {
+  return String(s || "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;" }[c]));
+}
+
+async function refreshState() {
+  try {
+    const res = await fetch("/api/v2/pairing/kiosk-state", { cache: "no-store" });
+    if (!res.ok) return;
+    const d = await res.json();
+    const firstLoad = lastState === null;
+    lastState = d;
+
+    document.getElementById("ipBadge").textContent = d.relay_url;
+    if (d.boss_paired && d.boss_info) {
+      document.getElementById("bossStatusBadge").textContent = `✅ 老闆已配對：${d.boss_info.device_id}`;
+      document.getElementById("thStatusBadge").className = "badge badge-th";
+      document.getElementById("thStatusBadge").textContent = "步驟 2 · 技師掃碼即配對（含老闆公鑰）";
+      document.getElementById("thHint").textContent = "技師掃描此碼即可一次完成中繼白名單與老闆公鑰綁定！";
+    } else {
+      document.getElementById("bossStatusBadge").textContent = "步驟 1 · 請先讓老闆掃描此 QR";
+      document.getElementById("thStatusBadge").className = "badge badge-warn";
+      document.getElementById("thStatusBadge").textContent = "建議先完成步驟 1 老闆配對";
+      document.getElementById("thHint").textContent = "老闆完成配對後，此碼會自動帶入老闆公鑰，技師一掃即通！";
+    }
+
+    document.getElementById("bossQrBox").innerHTML = d.boss_qr.qr_svg || "QR Error";
+    document.getElementById("bossTimer").textContent = `有效倒數：${fmtSec(d.boss_qr.remaining_sec)}（掃完自動換新）`;
+    document.getElementById("thQrBox").innerHTML = d.therapist_qr.qr_svg || "QR Error";
+    document.getElementById("thTimer").textContent = `有效倒數：${fmtSec(d.therapist_qr.remaining_sec)}（每位技師掃一次）`;
+
+    document.getElementById("webBossQr").innerHTML = d.web_portal.node_b_qr_svg || "";
+    document.getElementById("webBossUrl").textContent = d.web_portal.node_b_url;
+    document.getElementById("webThQr").innerHTML = d.web_portal.node_a_qr_svg || "";
+    document.getElementById("webThUrl").textContent = d.web_portal.node_a_url;
+
+    const devs = d.devices || [];
+    document.getElementById("devCount").textContent = devs.length;
+    if (!devs.length) {
+      document.getElementById("devList").innerHTML = '<span class="chip">尚未配對任何裝置，請先讓老闆掃描左側 QR Code</span>';
+    } else {
+      document.getElementById("devList").innerHTML = devs.map(x => {
+        const icon = x.role === "BOSS" ? "👔" : "💆";
+        const cls = x.status === "ACTIVE" ? "chip ok" : "chip";
+        return `<span class="${cls}">${icon} ${esc(x.device_id)} ${x.display_name ? "(" + esc(x.display_name) + ")" : ""} · ${esc(x.status)}</span>`;
+      }).join("");
+    }
+
+    const curIds = new Set(devs.map(x => x.device_id));
+    if (!firstLoad) {
+      for (const dev of devs) {
+        if (!lastDeviceIds.has(dev.device_id)) {
+          showToast(`✅ 配對成功：${dev.role === "BOSS" ? "老闆" : "技師"} ${dev.device_id} 已加入白名單！`);
+        }
+      }
+    }
+    lastDeviceIds = curIds;
+  } catch (e) {
+    // ignore transient poll errors
+  }
+}
+
+async function rotateToken(role) {
+  await fetch("/api/v2/pairing/tokens", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ role })
+  });
+  showToast(`已產生新的 ${role === "BOSS" ? "老闆" : "技師"} 一次性配對 QR`);
+  await refreshState();
+}
+
+function copyPayload(kind) {
+  if (!lastState) return;
+  const txt = kind === "BOSS" ? lastState.boss_qr.payload_json : lastState.therapist_qr.payload_json;
+  if (navigator.clipboard) {
+    navigator.clipboard.writeText(txt).then(() => showToast("已複製配對碼 JSON！"));
+  }
+}
+
+document.getElementById("btnRotBoss").onclick = () => rotateToken("BOSS");
+document.getElementById("btnRotTh").onclick = () => rotateToken("THERAPIST");
+document.getElementById("btnCopyBoss").onclick = () => copyPayload("BOSS");
+document.getElementById("btnCopyTh").onclick = () => copyPayload("THERAPIST");
+document.getElementById("tabPair").onclick = () => {
+  document.getElementById("tabPair").classList.add("active");
+  document.getElementById("tabWeb").classList.remove("active");
+  document.getElementById("panePair").classList.remove("hidden");
+  document.getElementById("paneWeb").classList.add("hidden");
+};
+document.getElementById("tabWeb").onclick = () => {
+  document.getElementById("tabWeb").classList.add("active");
+  document.getElementById("tabPair").classList.remove("active");
+  document.getElementById("paneWeb").classList.remove("hidden");
+  document.getElementById("panePair").classList.add("hidden");
+};
+
+refreshState();
+setInterval(refreshState, 3000);
+</script>
+</body>
+</html>
+"#;
+
 // ---------------------------------------------------------------------------
 // Router Factory & Server Runner
 // ---------------------------------------------------------------------------
@@ -1474,7 +2114,11 @@ pub fn create_router(settings: NodeRSettings) -> Router {
     let shared = Arc::new(settings);
     Router::new()
         .route("/", get(store_portal))
+        .route("/kiosk", get(android_kiosk_page))
         .route("/api/v2/health", get(health_check))
+        .route("/api/v2/pairing/kiosk-state", get(kiosk_state))
+        .route("/api/v2/pairing/tokens", post(mint_pairing_token))
+        .route("/api/v2/pairing/claim", post(claim_pairing_token))
         .route("/api/v2/uplink/records", post(uplink_records))
         .route("/api/v2/uplink/status", get(uplink_status))
         .route("/api/v2/uplink/fetch", get(fetch_uplink))

@@ -217,6 +217,15 @@ class ImportBossPairingRequest(BaseModel):
     relay_verify_pub_key: str | None = None
 
 
+class ClaimRelayPairingRequest(BaseModel):
+    qr_json: str | None = None
+    relay_url: str | None = None
+    pair_token: str | None = None
+    relay_verify_pub_key: str | None = None
+    boss_verify_pub_key: str | None = None
+    boss_encrypt_pub_key: str | None = None
+
+
 class CreateRecordRequest(BaseModel):
     record_type: str = Field(default="SERVICE")  # SERVICE | REVERSAL
     reversal_target_id: str | None = None
@@ -441,6 +450,82 @@ def create_app(settings: NodeASettings | None = None) -> FastAPI:
             if req.relay_verify_pub_key:
                 _set_cfg(conn, "relay_verify_pub_key", req.relay_verify_pub_key.strip().lower())
         return {"status": "success"}
+
+    @app.post("/api/node-a/pairing/claim-relay")
+    def claim_relay_pairing(req: ClaimRelayPairingRequest, request: Request) -> dict[str, Any]:
+        """One-scan QR pairing with Android / LAN Node R Kiosk."""
+        current: NodeASettings = request.app.state.settings
+        relay_url = (req.relay_url or "").strip().rstrip("/")
+        pair_token = (req.pair_token or "").strip()
+        qr_boss_vp = (req.boss_verify_pub_key or "").strip().lower()
+        qr_boss_ep = (req.boss_encrypt_pub_key or "").strip().lower()
+        qr_relay_pub = (req.relay_verify_pub_key or "").strip().lower()
+
+        if req.qr_json:
+            try:
+                parsed = json.loads(req.qr_json)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="Invalid pairing QR JSON") from exc
+            if not isinstance(parsed, dict):
+                raise HTTPException(status_code=400, detail="Pairing QR must be a JSON object")
+            if parsed.get("role") and str(parsed["role"]).upper() != "THERAPIST":
+                raise HTTPException(status_code=400, detail="This QR is for Boss, please scan the Therapist QR")
+            relay_url = str(parsed.get("relay_url") or relay_url).strip().rstrip("/")
+            pair_token = str(parsed.get("pair_token") or pair_token).strip()
+            qr_relay_pub = str(parsed.get("relay_verify_pub_key") or qr_relay_pub).strip().lower()
+            qr_boss_vp = str(parsed.get("boss_verify_pub_key") or qr_boss_vp).strip().lower()
+            qr_boss_ep = str(parsed.get("boss_encrypt_pub_key") or qr_boss_ep).strip().lower()
+
+        if not relay_url or not pair_token:
+            raise HTTPException(status_code=400, detail="relay_url and pair_token are required")
+
+        with connect(current.db_path) as conn:
+            dev_id = _get_cfg(conn, "device_id")
+            t_name = _get_cfg(conn, "therapist_name")
+            v_pub = _get_cfg(conn, "verify_pub_hex")
+            e_pub = _get_cfg(conn, "encrypt_pub_hex")
+
+        try:
+            with _make_client(current) as client:
+                resp = client.post(
+                    f"{relay_url}/api/v2/pairing/claim",
+                    json={
+                        "pair_token": pair_token,
+                        "device_id": dev_id,
+                        "display_name": t_name,
+                        "verify_pub_key": v_pub,
+                        "encrypt_pub_key": e_pub,
+                    },
+                )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Cannot reach Node R: {exc}") from exc
+
+        if resp.status_code != 200:
+            raise HTTPException(
+                status_code=resp.status_code,
+                detail=f"Node R rejected pairing: {resp.text}",
+            )
+        data = resp.json()
+        relay_pub = (data.get("relay_verify_pub_key") or qr_relay_pub or "").strip().lower()
+        boss_vp = (data.get("boss_verify_pub_key") or qr_boss_vp or "").strip().lower()
+        boss_ep = (data.get("boss_encrypt_pub_key") or qr_boss_ep or "").strip().lower()
+
+        with connect(current.db_path) as conn:
+            _set_cfg(conn, "relay_url", relay_url)
+            if relay_pub:
+                _set_cfg(conn, "relay_verify_pub_key", relay_pub)
+            if len(boss_vp) == 64:
+                _set_cfg(conn, "boss_verify_pub_key", boss_vp)
+            if len(boss_ep) == 64:
+                _set_cfg(conn, "boss_encrypt_pub_key", boss_ep)
+
+        return {
+            "status": "success",
+            "relay_url": relay_url,
+            "device_id": dev_id,
+            "boss_paired": len(boss_vp) == 64 and len(boss_ep) == 64,
+            "shop_name": data.get("shop_name", ""),
+        }
 
     @app.post("/api/node-a/records")
     def create_record(req: CreateRecordRequest, request: Request) -> dict[str, Any]:

@@ -12,3 +12,7 @@ __pycache__/
 *.pem
 *.key
 *.sk
+android-node-r/.gradle/
+android-node-r/app/build/
+android-node-r/app/src/main/jniLibs/
+*.apk

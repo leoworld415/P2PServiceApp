@@ -2,6 +2,20 @@
 
 All notable changes to **P2PServiceApp** are documented in this file.
 
+## [v2.3.0] - 2026-12-09
+
+### Added
+- **Old Android Phone as Node R QR Pairing Kiosk (`android-node-r/`, `P2PServiceApp-NodeR-Android.apk`)**:
+  - New Rust JNI library crate `p2p-android-jni` compiled for both `arm64-v8a` and `armeabi-v7a` (Android 7.0+ old phones, ~5 MB RAM in relay-only mode, zero root, no W^X `execve` restrictions).
+  - Native Android Kotlin Foreground Service (`RelayForegroundService` with `WakeLock` + `WifiLock` + `FLAG_KEEP_SCREEN_ON`) and full-screen Kiosk WebView (`GET /kiosk`) with one-tap mode switching between **Zero-Trust Relay Mode** and **All-in-One Zero-Install Mode (`R+A+B`)**.
+  - Alternative Termux one-line installer (`android-node-r/install_termux.sh`) and non-IT guide (`android-node-r/README.md`).
+- **Zero-Trust One-Scan QR Pairing Protocol (Rust + Python Node R, Node A & Node B)**:
+  - `GET /kiosk`, `GET /api/v2/pairing/kiosk-state` (strictly loopback-only to enforce physical presence at the counter phone), `POST /api/v2/pairing/tokens` (128-bit single-use 5-minute TTL tokens), and `POST /api/v2/pairing/claim` (atomic single-use claim with `409 Conflict` replay defense).
+  - Boss scans Boss QR on Node B (`POST /api/node-b/pairing/claim-relay`) → Therapist scans Therapist QR on Node A (`POST /api/node-a/pairing/claim-relay`, automatically receiving both Node R and Boss public keys in one scan) → Boss sync automatically pulls newly QR-paired therapists from Node R (`GET /api/v2/admin/devices`).
+  - Built-in camera QR scanner (`BarcodeDetector`) + paste fallback embedded into both Node A and Node B Web UIs.
+- **Unified All-Platform GitHub Release Pipeline**:
+  - Single release pipeline publishing `P2PServiceApp-NodeR-Android.apk`, `p2p-service-windows-portable.zip`, `p2p-service-windows-x86_64.exe`, `p2p-service-linux-x86_64`, and `SHA256SUMS.txt`.
+
 ## [v2.2.0] - 2026-12-09
 
 ### Added

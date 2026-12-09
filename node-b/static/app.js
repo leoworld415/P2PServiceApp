@@ -763,6 +763,74 @@ document.getElementById("setPinForm").addEventListener("submit", async (e) => {
   }
 });
 
+// One-Scan Android Node R QR Pairing for Boss (Camera + Paste)
+let bossQrStream = null;
+let bossQrTimer = null;
+
+function stopBossQrScanner() {
+  if (bossQrTimer) { clearInterval(bossQrTimer); bossQrTimer = null; }
+  if (bossQrStream) {
+    bossQrStream.getTracks().forEach((tr) => tr.stop());
+    bossQrStream = null;
+  }
+  const vid = document.getElementById("bossRelayQrVideo");
+  const stopBtn = document.getElementById("bossStopScanBtn");
+  if (vid) vid.classList.add("hidden");
+  if (stopBtn) stopBtn.classList.add("hidden");
+}
+
+async function submitBossRelayPair(rawJson) {
+  const txt = (rawJson || document.getElementById("bossRelayPairInput").value || "").trim();
+  if (!txt) return;
+  try {
+    const res = await api("/api/node-b/pairing/claim-relay", {
+      method: "POST",
+      body: JSON.stringify({ qr_json: txt }),
+    });
+    document.getElementById("bossRelayPairInput").value = "";
+    stopBossQrScanner();
+    showToast(`✅ 老闆端已成功綁定 Node R（${res.relay_url}）！現在可請技師掃碼配對`);
+    await loadState();
+  } catch (err) {
+    showToast(`配對失敗：${err.message}`, true);
+  }
+}
+
+document.getElementById("bossClaimRelayPairBtn")?.addEventListener("click", () => submitBossRelayPair());
+document.getElementById("bossStopScanBtn")?.addEventListener("click", stopBossQrScanner);
+document.getElementById("bossScanRelayQrBtn")?.addEventListener("click", async () => {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showToast("此瀏覽器環境無法啟用相機（請改用 HTTPS/localhost 或貼上配對碼）", true);
+    return;
+  }
+  if (typeof window.BarcodeDetector === "undefined") {
+    showToast("此瀏覽器不支援內建 BarcodeDetector，請用手機相機掃描後複製貼上配對碼", true);
+    return;
+  }
+  try {
+    const detector = new window.BarcodeDetector({ formats: ["qr_code"] });
+    const vid = document.getElementById("bossRelayQrVideo");
+    bossQrStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+    vid.srcObject = bossQrStream;
+    vid.classList.remove("hidden");
+    document.getElementById("bossStopScanBtn").classList.remove("hidden");
+    await vid.play();
+    bossQrTimer = setInterval(async () => {
+      try {
+        const codes = await detector.detect(vid);
+        if (codes && codes.length > 0 && codes[0].rawValue) {
+          document.getElementById("bossRelayPairInput").value = codes[0].rawValue;
+          stopBossQrScanner();
+          await submitBossRelayPair(codes[0].rawValue);
+        }
+      } catch (_) {}
+    }, 350);
+  } catch (err) {
+    stopBossQrScanner();
+    showToast(`無法啟動相機：${err.message}`, true);
+  }
+});
+
 async function bootstrapNodeB() {
   applyI18n();
   try {
