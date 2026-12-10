@@ -431,6 +431,26 @@ async fn test_rust_android_node_r_one_scan_qr_pairing_closed_loop() {
         .unwrap();
     assert_eq!(a_claim["boss_paired"], true);
 
+    // Once paired, Node R address is LOCKED on both Node A and Node B until re-pairing!
+    assert_eq!(
+        http.post(format!("{a_url}/api/node-a/config/profile"))
+            .json(&json!({ "relay_url": "http://192.168.99.99:8000" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        http.post(format!("{b_url}/api/node-b/config"))
+            .json(&json!({ "relay_url": "http://192.168.99.99:8000" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+
     // 5. Therapist creates service record & uploads encrypted envelope
     let rec = http
         .post(format!("{a_url}/api/node-a/records"))

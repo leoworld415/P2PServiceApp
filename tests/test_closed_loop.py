@@ -654,6 +654,24 @@ def test_android_node_r_one_scan_qr_pairing_closed_loop(tmp_path):
             assert a_pair.status_code == 200
             assert a_pair.json()["boss_paired"] is True
 
+            # Once paired, Node R address is LOCKED on both Node A and Node B until re-pairing!
+            assert a_client.get("/api/node-a/state").json()["profile"]["relay_url_locked"] is True
+            assert (
+                a_client.post(
+                    "/api/node-a/config/profile",
+                    json={"relay_url": "http://192.168.99.99:8000"},
+                ).status_code
+                == 400
+            )
+            assert b_client.get("/api/node-b/state").json()["profile"]["relay_url_locked"] is True
+            assert (
+                b_client.post(
+                    "/api/node-b/config",
+                    json={"relay_url": "http://192.168.99.99:8000"},
+                ).status_code
+                == 400
+            )
+
             # 5. Therapist immediately records a service & uploads encrypted envelope to Android Node R
             rec = a_client.post(
                 "/api/node-a/records",

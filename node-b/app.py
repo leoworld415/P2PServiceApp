@@ -820,6 +820,7 @@ def create_app(settings: NodeBSettings | None = None) -> FastAPI:
                     "encrypt_pub_key": encrypt_pub,
                     "relay_url": relay_url,
                     "relay_verify_pub_key": relay_pub,
+                    "relay_url_locked": bool(relay_pub),
                     "catalog_version": int(_get_cfg(conn, "catalog_version", "0")),
                     "clock_offset": int(_get_cfg(conn, "clock_offset", "0")),
                     "relay_clock_anomaly": _get_cfg(conn, "relay_clock_anomaly", "0") == "1",
@@ -859,7 +860,14 @@ def create_app(settings: NodeBSettings | None = None) -> FastAPI:
             if req.shop_name is not None:
                 _set_cfg(conn, "shop_name", req.shop_name.strip())
             if req.relay_url is not None:
-                _set_cfg(conn, "relay_url", req.relay_url.strip().rstrip("/"))
+                new_url = req.relay_url.strip().rstrip("/")
+                cur_url = _get_cfg(conn, "relay_url").strip().rstrip("/")
+                if _get_cfg(conn, "relay_verify_pub_key") and new_url != cur_url:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Node R address is locked after pairing. Please re-pair via QR to change it.",
+                    )
+                _set_cfg(conn, "relay_url", new_url)
             if req.boss_device_id is not None:
                 _set_cfg(conn, "boss_device_id", req.boss_device_id.strip())
             if req.boss_whatsapp is not None:

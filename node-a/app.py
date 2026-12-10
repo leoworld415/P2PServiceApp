@@ -480,6 +480,7 @@ def create_app(settings: NodeASettings | None = None) -> FastAPI:
                     "boss_verify_pub_key": _get_cfg(conn, "boss_verify_pub_key"),
                     "boss_encrypt_pub_key": _get_cfg(conn, "boss_encrypt_pub_key"),
                     "boss_paired": boss_paired,
+                    "relay_url_locked": bool(boss_paired or _get_cfg(conn, "relay_verify_pub_key")),
                     "catalog_version": int(_get_cfg(conn, "catalog_version", "0")),
                     "clock_offset": int(_get_cfg(conn, "clock_offset", "0")),
                     "can_change_device_id": len(records) == 0,
@@ -529,7 +530,18 @@ def create_app(settings: NodeASettings | None = None) -> FastAPI:
             if req.therapist_name is not None:
                 _set_cfg(conn, "therapist_name", req.therapist_name.strip())
             if req.relay_url is not None:
-                _set_cfg(conn, "relay_url", req.relay_url.strip().rstrip("/"))
+                new_url = req.relay_url.strip().rstrip("/")
+                cur_url = _get_cfg(conn, "relay_url").strip().rstrip("/")
+                is_locked = bool(
+                    (_get_cfg(conn, "boss_verify_pub_key") and _get_cfg(conn, "boss_encrypt_pub_key"))
+                    or _get_cfg(conn, "relay_verify_pub_key")
+                )
+                if is_locked and new_url != cur_url:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Node R address is locked after pairing. Please re-pair via QR to change it.",
+                    )
+                _set_cfg(conn, "relay_url", new_url)
             if req.boss_whatsapp is not None:
                 _set_cfg(conn, "boss_whatsapp", req.boss_whatsapp.strip())
             if req.boss_wechat is not None:

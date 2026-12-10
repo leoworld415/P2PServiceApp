@@ -652,6 +652,7 @@ async fn get_state(State(state): State<Arc<AppState>>) -> Response {
             "boss_verify_pub_key": boss_verify,
             "boss_encrypt_pub_key": boss_encrypt,
             "boss_paired": boss_paired,
+            "relay_url_locked": boss_paired || !get_cfg(&conn, "relay_verify_pub_key", "").is_empty(),
             "catalog_version": get_cfg(&conn, "catalog_version", "0").parse::<i64>().unwrap_or(0),
             "clock_offset": get_cfg(&conn, "clock_offset", "0").parse::<i64>().unwrap_or(0),
             "can_change_device_id": records.is_empty(),
@@ -714,7 +715,18 @@ async fn update_profile(
         let _ = set_cfg(&conn, "therapist_name", name.trim());
     }
     if let Some(url) = req.relay_url {
-        let _ = set_cfg(&conn, "relay_url", url.trim().trim_end_matches('/'));
+        let new_url = url.trim().trim_end_matches('/');
+        let cur_url = get_cfg(&conn, "relay_url", "");
+        let is_locked = (!get_cfg(&conn, "boss_verify_pub_key", "").is_empty()
+            && !get_cfg(&conn, "boss_encrypt_pub_key", "").is_empty())
+            || !get_cfg(&conn, "relay_verify_pub_key", "").is_empty();
+        if is_locked && new_url != cur_url.trim().trim_end_matches('/') {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "Node R address is locked after pairing. Please re-pair via QR to change it.",
+            );
+        }
+        let _ = set_cfg(&conn, "relay_url", new_url);
     }
     if let Some(wa) = req.boss_whatsapp {
         let _ = set_cfg(&conn, "boss_whatsapp", wa.trim());

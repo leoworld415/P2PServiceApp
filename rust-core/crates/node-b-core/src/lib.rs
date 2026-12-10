@@ -1124,6 +1124,7 @@ async fn get_state(State(state): State<Arc<AppState>>) -> Response {
             "encrypt_pub_key": encrypt_pub,
             "relay_url": relay_url,
             "relay_verify_pub_key": relay_pub,
+            "relay_url_locked": !relay_pub.is_empty(),
             "catalog_version": get_cfg(&conn, "catalog_version", "0").parse::<i64>().unwrap_or(0),
             "clock_offset": get_cfg(&conn, "clock_offset", "0").parse::<i64>().unwrap_or(0),
             "relay_clock_anomaly": get_cfg(&conn, "relay_clock_anomaly", "0") == "1",
@@ -1171,7 +1172,17 @@ async fn update_config(
         let _ = set_cfg(&conn, "shop_name", s.trim());
     }
     if let Some(u) = req.relay_url {
-        let _ = set_cfg(&conn, "relay_url", u.trim().trim_end_matches('/'));
+        let new_url = u.trim().trim_end_matches('/');
+        let cur_url = get_cfg(&conn, "relay_url", "");
+        if !get_cfg(&conn, "relay_verify_pub_key", "").is_empty()
+            && new_url != cur_url.trim().trim_end_matches('/')
+        {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "Node R address is locked after pairing. Please re-pair via QR to change it.",
+            );
+        }
+        let _ = set_cfg(&conn, "relay_url", new_url);
     }
     if let Some(d) = req.boss_device_id {
         let _ = set_cfg(&conn, "boss_device_id", d.trim());

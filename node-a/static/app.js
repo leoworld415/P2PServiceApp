@@ -367,7 +367,17 @@ function renderState() {
     ? t("unlockedDeviceId")
     : t("lockedDeviceId");
   document.getElementById("cfgTherapistName").value = p.therapist_name;
-  document.getElementById("cfgRelayUrl").value = p.relay_url;
+  const relayEl = document.getElementById("cfgRelayUrl");
+  relayEl.value = p.relay_url;
+  relayEl.disabled = Boolean(p.relay_url_locked);
+  const relayHint = document.getElementById("relayUrlLockHint");
+  if (relayHint) {
+    relayHint.textContent = p.relay_url_locked
+      ? (lang === "zh"
+          ? "🔒 配對完成已鎖定，防止誤改；如需更換中繼機請重新掃碼對碼。"
+          : "🔒 Locked after pairing; re-pair via QR to change Node R.")
+      : "";
+  }
   if (document.getElementById("cfgBossWhatsapp")) {
     document.getElementById("cfgBossWhatsapp").value = p.boss_whatsapp || "";
   }
@@ -567,7 +577,9 @@ document.getElementById("profileForm").addEventListener("submit", async (e) => {
       body: JSON.stringify({
         device_id: document.getElementById("cfgDeviceId").value.trim(),
         therapist_name: document.getElementById("cfgTherapistName").value.trim(),
-        relay_url: document.getElementById("cfgRelayUrl").value.trim(),
+        ...(document.getElementById("cfgRelayUrl").disabled
+          ? {}
+          : { relay_url: document.getElementById("cfgRelayUrl").value.trim() }),
         boss_whatsapp: document.getElementById("cfgBossWhatsapp")?.value.trim() || "",
         boss_wechat: document.getElementById("cfgBossWechat")?.value.trim() || "",
       }),

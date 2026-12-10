@@ -446,7 +446,17 @@ function renderState() {
   document.getElementById("bossPairingJson").value = state.pairing.json;
   document.getElementById("bootstrapCliBox").value = p.bootstrap_cli;
   document.getElementById("cfgShopName").value = p.shop_name;
-  document.getElementById("cfgRelayUrl").value = p.relay_url;
+  const bRelayEl = document.getElementById("cfgRelayUrl");
+  bRelayEl.value = p.relay_url;
+  bRelayEl.disabled = Boolean(p.relay_url_locked);
+  const bRelayHint = document.getElementById("bossRelayLockHint");
+  if (bRelayHint) {
+    bRelayHint.textContent = p.relay_url_locked
+      ? (lang === "zh"
+          ? "🔒 已配對鎖定，防止誤改；如需更換 Node R 請使用上方重新掃碼對碼。"
+          : "🔒 Locked after pairing; scan Boss QR above to re-pair.")
+      : "";
+  }
   if (document.getElementById("cfgBossWhatsapp")) {
     document.getElementById("cfgBossWhatsapp").value = p.boss_whatsapp || "";
   }
@@ -616,7 +626,9 @@ document.getElementById("bossConfigForm").addEventListener("submit", async (e) =
       method: "POST",
       body: JSON.stringify({
         shop_name: document.getElementById("cfgShopName").value.trim(),
-        relay_url: document.getElementById("cfgRelayUrl").value.trim(),
+        ...(document.getElementById("cfgRelayUrl").disabled
+          ? {}
+          : { relay_url: document.getElementById("cfgRelayUrl").value.trim() }),
         boss_whatsapp: document.getElementById("cfgBossWhatsapp")?.value.trim() || "",
         boss_wechat: document.getElementById("cfgBossWechat")?.value.trim() || "",
       }),
