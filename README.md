@@ -3,16 +3,16 @@
 > **Zero-Trust Closed-Loop Edge-Relay Service Management System (`SSD v2.1`)**  
 > 離線優先、零雲端成本的單店回佣與帳務系統：以店內電腦 **Node R** 作為盲遞中繼，串聯 **Node A（技師端網站）** 與 **Node B（老闆總控台）**，完成端到端加密記帳、雜湊鏈防弊稽核、個人加密結算對帳、即時裝置撤銷與零知識災難復原。
 
-[![Release](https://img.shields.io/badge/release-v2.4.0-0f766e?style=flat-square)](https://github.com/leoworld415/P2PServiceApp/releases/tag/v2.4.0)
+[![Release](https://img.shields.io/badge/release-v2.4.1-0f766e?style=flat-square)](https://github.com/leoworld415/P2PServiceApp/releases/tag/v2.4.1)
 [![Spec](https://img.shields.io/badge/spec-SSD%20v2.1-1e40af?style=flat-square)](docs/SSD_v2.1.md)
 [![Android APK](https://img.shields.io/badge/Android%20Node%20R-APK%20%2B%20Install%20Guide-16a34a?style=flat-square)](android-node-r/README.md)
 [![Rust Core](https://img.shields.io/badge/Rust%20Core-~15%20MB%20RAM-ea580c?style=flat-square)](rust-core/README.md)
 [![Install Guide](https://img.shields.io/badge/docs-Installation%20Guide-0284c7?style=flat-square)](docs/INSTALLATION.md)
-[![Tests](https://img.shields.io/badge/tests-Python%2030%20%2B%20Rust%20%2B%20Android%20CI-16a34a?style=flat-square)](#installation-guide超簡易安裝--免裝-python-3-分鐘上手)
+[![Tests](https://img.shields.io/badge/tests-Python%2031%20%2B%20Rust%20%2B%20Android%20CI-16a34a?style=flat-square)](#installation-guide超簡易安裝--免裝-python-3-分鐘上手)
 
 ---
 
-> **🚀 v2.4.0 正式發佈**：新增 **WhatsApp / WeChat 收款短訊雙重對帳**（防竄改 `CHK-XXXXXXXX` 核銷與漏單偵測）、**Node A 服務項目強制下拉選單**、**配對後前後端鎖定 Node R 位址防誤改**、**友善中文連線狀態與隱藏機密公鑰介面**，以及完整 **[Android APK 安裝與防休眠設定指南](android-node-r/README.md)**！
+> **🚀 v2.4.1 正式發佈**：新增 **無鏡頭桌機／路由器換 IP 補救解鎖**（Node B 需驗證 Boss PIN 解除中繼位址鎖定，儲存後自動重新鎖定）、**WhatsApp / WeChat 收款短訊香港時區 (`UTC+8 / HKT`) 與白標店名自動連動**、**Node A 服務項目強制下拉選單**、**友善中文連線狀態與隱藏機密公鑰**，以及完整 **[Android APK 安裝與防休眠設定指南](android-node-r/README.md)**！
 >
 > **📱 舊 Android 手機變身 Node R 掃碼配對站**：把抽屜裡的舊 Android 7.0+ 手機安裝 **[`P2PServiceApp-NodeR-Android.apk`](https://github.com/leoworld415/P2PServiceApp/releases/latest)**，螢幕立刻變身門市 QR 配對立牌 — **老闆與技師各掃一次手機上的 QR Code 就完成零信任配對！** 詳見 **[Android APK 完整安裝教學 (`android-node-r/README.md`)](android-node-r/README.md)**。
 >

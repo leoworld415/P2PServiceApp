@@ -211,7 +211,7 @@ class MainActivity : Activity() {
             5. 升級提醒：日後更新新版 APK 請直接覆蓋安裝，勿先解除安裝，已配對資料會完整保留。
         """.trimIndent()
         AlertDialog.Builder(this)
-            .setTitle("📱 Android Node R 安裝與使用指南 (v2.4.0)")
+            .setTitle("📱 Android Node R 安裝與使用指南 (v2.4.1)")
             .setMessage(guide)
             .setPositiveButton("知道了", null)
             .show()

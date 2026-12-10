@@ -2,6 +2,16 @@
 
 All notable changes to **P2PServiceApp** are documented in this file.
 
+## [v2.4.1] - 2026-12-10
+
+### Added & Improved
+- **Router IP Change Recovery (Webcam-Free Desktop Unlock — Python & Rust)**:
+  - Added an opt-in collapsed **"⚙️ 無鏡頭桌機 / 路由器換 IP？解除中繼位址鎖定"** recovery path under the locked Node R address field on both Node B and Node A.
+  - On Node B, unlocking a paired `relay_url` requires verifying **Boss PIN** (`401` on invalid PIN when PIN is enabled, or double confirmation otherwise) and immediately re-locks after saving while preserving paired keys.
+- **Hong Kong Time (`UTC+8 / HKT`) & White-Label Shop Name in WhatsApp/WeChat Receipts (Python & Rust)**:
+  - Formatted all WhatsApp / WeChat dual-reconciliation receipt timestamps in Hong Kong Time (`YYYY-MM-DD HH:MM:SS (HKT)`).
+  - Boss signed catalog now propagates `shop_name` to Node A so receipt headers automatically display `💰【<店名> · 收款雙重對帳通知】`.
+
 ## [v2.4.0] - 2026-12-10
 
 ### Added

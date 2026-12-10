@@ -241,7 +241,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           cat > /tmp/release_notes.md <<'NOTES'
-          ## 🚀 P2PServiceApp v2.4.0 — WhatsApp/WeChat 雙重對帳 · 防呆防誤改 UI 升級 · 完整 Android APK 安裝指南
+          ## 🚀 P2PServiceApp v2.4.1 — 換 IP 驗證解鎖補救 · 香港時區 UTC+8 & 店名對帳短訊 · 完整 Android APK 安裝指南
 
           ### 📦 一鍵下載（免裝 Python · 三種舊設備任選）
 
@@ -254,31 +254,28 @@ jobs:
             curl -fsSL https://raw.githubusercontent.com/leoworld415/P2PServiceApp/main/install_rust_ubuntu.sh | bash
             ```
 
+          ### ✨ v2.4.1 更新亮點
+
+          1. **🔓 路由器重啟換 IP 補救路徑（無鏡頭桌機也能解鎖改 IP）**：
+             - 配對後預設依然前後端鎖定 Node R 位址防誤改；若店內路由器重啟更換 IP 且桌機無相機掃碼，可於 Node B 展開 **「⚙️ 無鏡頭桌機 / 路由器換 IP？解除中繼位址鎖定」** 並驗證 **Boss PIN**（Node A 需二次確認）臨時修改新 IP，儲存後立即自動重新鎖定且不遺失配對金鑰。
+          2. **🕒 WhatsApp / WeChat 收款短訊全面升級香港時區 (`UTC+8 / HKT`) ＋ 自動帶入店名**：
+             - 收款雙重對帳短訊時間統一轉為香港時間 `YYYY-MM-DD HH:MM:SS (HKT)`。
+             - 老闆於 Node B 發佈簽章價目表時自動將門市名稱 (`shop_name`) 同步至全店技師手機，收款短訊自動顯示 `💰【<店名> · 收款雙重對帳通知】`。
+          3. **📋 完整承襲 v2.4.0 強化體驗**：
+             - Node A 服務項目強制下拉選單（雙向連動價目表）、WhatsApp/WeChat `CHK-XXXXXXXX` 批次防竄改對帳、友善中文紅綠連線測試卡、隱藏原始公鑰與 JSON，以及內建 `?` 教學按鈕之 Android APK。
+
           ### 📱 Android APK 3 步驟簡易安裝指南（無 IT 背景適用）
 
-          1. **下載與安裝 APK**：用舊 Android 7.0+ 手機點下方 **`P2PServiceApp-NodeR-Android.apk`** 下載並點擊開啟 → 若系統提示「不允許未知來源應用程式」，點 **「設定 → 允許這個來源」** 返回後按 **「安裝」**（若 Play 安全防護提示未經辨識開發者，選「更多詳情 → 仍要安裝」）。
-          2. **允許通知與關閉省電休眠**：開啟 **「P2P Node R 配對站」**，點 **「允許通知」**；再到手機「應用程式資訊 → 電池」改為 **「不受限制」**（小米／華為請同時開啟「自啟動」），插電連上店內 Wi-Fi。
-          3. **掃碼配對即可開工**：
-             - **預設「純中繼模式」**（約 5 MB 記憶體、不存私鑰）：老闆 Node B 掃左邊「👔 老闆配對 QR」→ 技師 Node A 掃右邊「💆 技師配對 QR」即完成配對！
-             - **「全開 (R+A+B) 免裝模式」**：點右上角切換並設老闆密碼，員工與老闆手機直接用原生相機掃 QR 開網頁即可記帳！
-             - 詳細排錯與路由器固定 IP 設定請見 **[`ANDROID_APK_INSTALL_GUIDE.md`](https://github.com/leoworld415/P2PServiceApp/blob/main/android-node-r/README.md)** 或點擊 App 右上角 **`?`** 查看內建教學。
-
-          ### ✨ v2.4.0 新增與改善亮點
-
-          1. **💬 WhatsApp / WeChat 收款短訊雙重對帳**：
-             - Node A 新增收款方式選擇（現金 / FPS / PayMe / 微信 / 支付寶 / 刷卡），建檔後一鍵發送附防偽對帳碼 (`CHK-XXXXXXXX`) 的收款短訊給老闆。
-             - Node B 老闆設定 WhatsApp / WeChat 後透過簽章目錄自動下發至全店；支援批次貼上短訊核銷，即時抓出**金額竄改**或**漏單未入帳**。
-          2. **📋 Node A 服務項目改為強制下拉列表選擇**：禁止手動亂打服務名稱，強制從老闆已簽章同步的價目表點選或下拉選單選擇，並自動連動標準時長、建議收費與回佣。
-          3. **🔒 配對後前後端鎖定 Node R 位址**：Node A 與 Node B 配對完成後自動封鎖中繼位址編輯（後端同步阻擋手動修改），直到重新掃碼對碼才解鎖。
-          4. **✨ 友善操作介面與機密收折**：測試 Node R 連線改為中文紅綠狀態卡（不再直出原始 JSON），配對頁的原始公鑰與 JSON 收納於進階摺疊選單。
-          5. **📱 Android APK 完整安裝指南 + 內建教學按鈕**：補齊 `android-node-r/README.md`、`docs/INSTALLATION.md`、Release 附件與 App 內建 `?` 教學彈窗。
+          1. **下載與安裝 APK**：用舊 Android 7.0+ 手機下載下方 **`P2PServiceApp-NodeR-Android.apk`** 並點擊開啟 → 允許「未知來源應用程式」完成安裝（若已裝舊版請直接覆蓋更新，不會遺失資料）。
+          2. **允許通知與關閉省電休眠**：開啟 **「P2P Node R 配對站」**，點 **「允許通知」**；至手機「應用程式資訊 → 電池」改為 **「不受限制」**（小米／華為請開啟「自啟動」），插電連上店內 Wi-Fi。
+          3. **掃碼配對即可開工**：老闆 Node B 掃「👔 老闆配對 QR」→ 技師 Node A 掃「💆 技師配對 QR」（或點右上角切換「全開 R+A+B 免裝模式」）。詳見 **[`ANDROID_APK_INSTALL_GUIDE.md`](https://github.com/leoworld415/P2PServiceApp/blob/main/android-node-r/README.md)**。
           NOTES
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "$TAG - WhatsApp/WeChat Dual Reconcile, Hardened UX & Android APK Guide" --notes-file /tmp/release_notes.md
+            gh release edit "$TAG" --title "$TAG - PIN Relay Unlock Recovery, HKT + Shop Name Receipts & Android APK Guide" --notes-file /tmp/release_notes.md
             gh release upload "$TAG" release-assets/* --clobber
           else
             gh release create "$TAG" release-assets/* \
-              --title "$TAG - WhatsApp/WeChat Dual Reconcile, Hardened UX & Android APK Guide" \
+              --title "$TAG - PIN Relay Unlock Recovery, HKT + Shop Name Receipts & Android APK Guide" \
               --notes-file /tmp/release_notes.md
           fi
