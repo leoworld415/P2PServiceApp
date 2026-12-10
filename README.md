@@ -3,16 +3,18 @@
 > **Zero-Trust Closed-Loop Edge-Relay Service Management System (`SSD v2.1`)**  
 > 離線優先、零雲端成本的單店回佣與帳務系統：以店內電腦 **Node R** 作為盲遞中繼，串聯 **Node A（技師端網站）** 與 **Node B（老闆總控台）**，完成端到端加密記帳、雜湊鏈防弊稽核、個人加密結算對帳、即時裝置撤銷與零知識災難復原。
 
-[![Release](https://img.shields.io/badge/release-v2.3.0-0f766e?style=flat-square)](https://github.com/leoworld415/P2PServiceApp/releases/tag/v2.3.0)
+[![Release](https://img.shields.io/badge/release-v2.4.0-0f766e?style=flat-square)](https://github.com/leoworld415/P2PServiceApp/releases/tag/v2.4.0)
 [![Spec](https://img.shields.io/badge/spec-SSD%20v2.1-1e40af?style=flat-square)](docs/SSD_v2.1.md)
-[![Android APK](https://img.shields.io/badge/Android%20Node%20R-APK%205.5%20MB-16a34a?style=flat-square)](android-node-r/README.md)
+[![Android APK](https://img.shields.io/badge/Android%20Node%20R-APK%20%2B%20Install%20Guide-16a34a?style=flat-square)](android-node-r/README.md)
 [![Rust Core](https://img.shields.io/badge/Rust%20Core-~15%20MB%20RAM-ea580c?style=flat-square)](rust-core/README.md)
 [![Install Guide](https://img.shields.io/badge/docs-Installation%20Guide-0284c7?style=flat-square)](docs/INSTALLATION.md)
-[![Tests](https://img.shields.io/badge/tests-Python%2029%20%2B%20Rust%20%2B%20Android%20CI-16a34a?style=flat-square)](#installation-guide超簡易安裝--免裝-python-3-分鐘上手)
+[![Tests](https://img.shields.io/badge/tests-Python%2030%20%2B%20Rust%20%2B%20Android%20CI-16a34a?style=flat-square)](#installation-guide超簡易安裝--免裝-python-3-分鐘上手)
 
 ---
 
-> **📱 v2.3.0 正式支援「舊 Android 手機變身 Node R 掃碼配對站」**：把抽屜裡的舊 Android 7.0+ 手機安裝 **[`P2PServiceApp-NodeR-Android.apk`](https://github.com/leoworld415/P2PServiceApp/releases/latest)**，螢幕立刻變身門市 QR 配對立牌 — **老闆與技師各掃一次手機上的 QR Code 就完成零信任配對！** 詳見 [`android-node-r/README.md`](android-node-r/README.md)。
+> **🚀 v2.4.0 正式發佈**：新增 **WhatsApp / WeChat 收款短訊雙重對帳**（防竄改 `CHK-XXXXXXXX` 核銷與漏單偵測）、**Node A 服務項目強制下拉選單**、**配對後前後端鎖定 Node R 位址防誤改**、**友善中文連線狀態與隱藏機密公鑰介面**，以及完整 **[Android APK 安裝與防休眠設定指南](android-node-r/README.md)**！
+>
+> **📱 舊 Android 手機變身 Node R 掃碼配對站**：把抽屜裡的舊 Android 7.0+ 手機安裝 **[`P2PServiceApp-NodeR-Android.apk`](https://github.com/leoworld415/P2PServiceApp/releases/latest)**，螢幕立刻變身門市 QR 配對立牌 — **老闆與技師各掃一次手機上的 QR Code 就完成零信任配對！** 詳見 **[Android APK 完整安裝教學 (`android-node-r/README.md`)](android-node-r/README.md)**。
 >
 > **⚡ 同時內建全平台 Rust 原生輕量核心（[`rust-core/`](rust-core/README.md)）+ 老闆密碼保護（Boss PIN）**：支援 Windows 懶人包（`p2p-service-windows-portable.zip`）與 Ubuntu 老舊筆電一行安裝，全開僅 **~10–18 MB RAM**、免裝 Python！
 
@@ -85,8 +87,10 @@ flowchart LR
 
 ### 📱 方案 0（最省錢 · 零電腦！）：用抽屜裡的舊 Android 手機當 Node R 掃碼配對站
 
-1. 在舊 Android 7.0+ 手機前往 **[Releases 最新版本](https://github.com/leoworld415/P2PServiceApp/releases/latest)** 下載並安裝 **`P2PServiceApp-NodeR-Android.apk`**（5.5 MB），插上充電器、連上店內 Wi-Fi。
-2. 打開 App，舊手機螢幕立即顯示 **「👔 老闆配對 QR」** 與 **「💆 技師配對 QR」** —— 老闆與技師各掃一次就完成零信任配對（或切換右上角「單機全開模式」，手機免裝 App 掃碼直開網頁）！詳見 [`android-node-r/README.md`](android-node-r/README.md)。
+1. 在舊 Android 7.0+ 手機前往 **[Releases 最新版本](https://github.com/leoworld415/P2PServiceApp/releases/latest)** 下載 **`P2PServiceApp-NodeR-Android.apk`**（~5.5 MB），依手機提示允許「安裝未知來源應用程式」完成安裝。
+2. 開啟 **「P2P Node R 配對站」**，允許通知並將電池省電策略設為 **「不受限制」**，插上充電器連上店內 Wi-Fi。
+3. 舊手機螢幕立即顯示 **「👔 老闆配對 QR」** 與 **「💆 技師配對 QR」** —— 老闆與技師各掃一次就完成零信任配對（或點右上角切換「全開 R+A+B 模式」，手機免裝 App 掃碼直開網頁）！
+4. 👉 **[查看完整 Android APK 安裝、防休眠與常見排錯指南 (`android-node-r/README.md`)](android-node-r/README.md)**。
 
 ### ⚡ 方案 A（店內電腦最簡單）：Rust 單檔免裝版（免裝 Python · 老機省資源）
 
@@ -203,6 +207,7 @@ P2PServiceApp/
 ## 相關文件
 
 - [完整安裝與部署指南 Installation Guide](docs/INSTALLATION.md)
+- [Android APK 完整安裝與排錯指南](android-node-r/README.md)
 - [系統規格書 SSD v2.1](docs/SSD_v2.1.md)
 - [版本更新紀錄 CHANGELOG](CHANGELOG.md)
 - [Node R 詳細安裝與部署說明](node-r/README.md)

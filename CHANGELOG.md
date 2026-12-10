@@ -2,6 +2,21 @@
 
 All notable changes to **P2PServiceApp** are documented in this file.
 
+## [v2.4.0] - 2026-12-10
+
+### Added
+- **WhatsApp / WeChat Dual-Channel Payment Reconciliation (Python + Rust)**:
+  - Node A payment method selector (`CASH` / `FPS` / `PAYME` / `WECHAT_PAY` / `ALIPAY` / `CARD`) and instant tamper-evident receipt message with `CHK-XXXXXXXX` verification code (`wa.me`, `weixin://`, Web Share / one-tap copy).
+  - Node B Boss WhatsApp & WeChat contact configuration auto-synced to all therapists via the Boss-signed service catalog.
+  - Node B batch SMS reconciliation (`POST /api/node-b/reconcile/sms`) verifying receipt IDs, amounts, and `CHK-XXXXXXXX` codes against the master ledger to mark `MATCHED` and flag `MISMATCH` (tampered amount/code) or `MISSING_IN_LEDGER` (unsynced/omitted orders).
+- **Complete Android APK Installation & Troubleshooting Guide**:
+  - Added full non-IT Android APK sideloading, battery-optimization exemption, mode-switching, safe in-place upgrade, and router troubleshooting guides in `android-node-r/README.md`, `docs/INSTALLATION.md`, and bundled `ANDROID_APK_INSTALL_GUIDE.md` in GitHub Releases, plus an in-app `?` quick-guide dialog in `MainActivity.kt`.
+
+### Improved (UX & Security Hardening)
+- **Catalog Dropdown Selector on Node A**: Replaced free-text service name input with a strict catalog `<select>` dropdown synced two-way with quick-pick tiles; blocks submission until a synced Boss catalog item is selected.
+- **Lock Node R Address After Pairing (Node A & Node B, UI + Backend)**: Once paired, `relay_url` is locked (`disabled` in UI and enforced with `400 Bad Request` in Python & Rust backends) until re-paired via QR code.
+- **Friendly Connection Test & Hidden Sensitive Key Material**: Replaced raw JSON alert on Node A "Test Node R Health" with human-readable green/red status cards, and collapsed raw Ed25519/X25519 public keys and raw pairing JSON behind optional IT `<details>` toggles on both Node A and Node B.
+
 ## [v2.3.0] - 2026-12-09
 
 ### Added

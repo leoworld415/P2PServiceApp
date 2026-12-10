@@ -224,10 +224,12 @@ jobs:
           cp dist/windows/p2p-service.exe release-assets/p2p-service-windows-x86_64.exe
 
           cp dist/android/P2PServiceApp-NodeR-Android.apk release-assets/P2PServiceApp-NodeR-Android.apk
+          cp android-node-r/README.md release-assets/ANDROID_APK_INSTALL_GUIDE.md
 
           cp dist/windows/p2p-service.exe portable-win/p2p-service.exe
           cp start_rust_core.bat open_firewall_ports.bat start_node_a.bat start_node_b.bat portable-win/
           cp docs/INSTALLATION.md portable-win/docs/INSTALLATION.md
+          cp android-node-r/README.md portable-win/docs/ANDROID_APK_INSTALL_GUIDE.md
           (cd portable-win && zip -r ../release-assets/p2p-service-windows-portable.zip .)
 
           (cd release-assets && sha256sum P2PServiceApp-NodeR-Android.apk p2p-service-windows-portable.zip p2p-service-windows-x86_64.exe p2p-service-linux-x86_64 > SHA256SUMS.txt)
@@ -239,14 +241,12 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           cat > /tmp/release_notes.md <<'NOTES'
-          ## 📱 P2PServiceApp v2.3.0 — 舊 Android 手機變身 Node R 掃碼配對站 · 全平台單檔零門檻
-
-          不用買伺服器、不用開電腦！找一支抽屜裡的 **舊 Android 7.0+ 手機** 裝上 APK、插上電源連上店內 Wi-Fi，立刻變身 **24/7 門市零信任盲遞中繼 + 掃碼配對立牌** —— **老闆與技師各掃一次螢幕上的 QR Code 就完成配對！**
+          ## 🚀 P2PServiceApp v2.4.0 — WhatsApp/WeChat 雙重對帳 · 防呆防誤改 UI 升級 · 完整 Android APK 安裝指南
 
           ### 📦 一鍵下載（免裝 Python · 三種舊設備任選）
 
           - **📱 舊 Android 手機（Android 7.0+，同時支援 ARM64 & 32-bit ARMv7）**：
-            下載下方 **`P2PServiceApp-NodeR-Android.apk`** → 安裝開啟 → 螢幕直接顯示「👔 老闆配對 QR」與「💆 技師配對 QR」！（純中繼模式僅佔 ~5 MB RAM，亦可一鍵切換「單機全開 R+A+B 免裝網頁模式」）
+            下載下方 **`P2PServiceApp-NodeR-Android.apk`**（附 **`ANDROID_APK_INSTALL_GUIDE.md`** 完整教學）→ 安裝開啟 → 螢幕直接顯示「👔 老闆配對 QR」與「💆 技師配對 QR」！
           - **🖥️ Windows 店內電腦（最簡單！）**：
             下載下方 **`p2p-service-windows-portable.zip`** → 解壓縮 → 雙擊 **`start_rust_core.bat`** → 設定 4 碼以上老闆密碼 → 手機掃 QR Code 即用！
           - **🐧 Ubuntu / Debian 老舊筆電（免編譯秒裝、開機自啟、64 MB 記憶體上限）**：
@@ -254,23 +254,31 @@ jobs:
             curl -fsSL https://raw.githubusercontent.com/leoworld415/P2PServiceApp/main/install_rust_ubuntu.sh | bash
             ```
 
-          ### ✨ v2.3.0 新增亮點
+          ### 📱 Android APK 3 步驟簡易安裝指南（無 IT 背景適用）
 
-          1. **Android Node R 原生掃碼配對站 (`P2PServiceApp-NodeR-Android.apk`)**：
-             - 內嵌原生 Rust JNI 核心 (`p2p-android-jni`，支援 `arm64-v8a` + `armeabi-v7a`)，於 Android 前景服務 (`ForegroundService` + `WakeLock` + `WifiLock` + 螢幕常亮) 穩定運行。
-             - **零信任實體臨場配對協定**：`/kiosk` 與 `/api/v2/pairing/kiosk-state` 嚴格限定僅限本機螢幕 (`127.0.0.1`) 讀取，杜絕區網遠端竊取配對碼；128-bit 一次性 5 分鐘有效 Token，掃完原子作廢並自動換新。
-          2. **老闆與技師一掃即通（免打 IP · 免複製貼上 JSON）**：
-             - **步驟 1**：老闆在 Node B「裝置與配對」掃描舊手機上的「👔 老闆配對 QR」→ 立即綁定 Node R 白名單，舊手機螢幕亮綠燈並自動將老闆公鑰整合進技師 QR。
-             - **步驟 2**：技師在 Node A「裝置配對」掃描舊手機上的「💆 技師配對 QR」→ 一次同時完成 Node R 白名單加入 + 鎖定老闆 `Ed25519` / `X25519` 公鑰。
-             - **步驟 3**：老闆按「拉取密文並稽核」時自動從 Node R 同步所有已掃碼配對的技師清單並完成端到端解密對帳。
-          3. **全平台自動化驗證**：Rust 全工作區測試 + 跨語言 BIP-39 HKDF 位元組比對 + Python 29 項閉環與防弊測試 + Android ARM64/ARMv7 APK 建置全數通過。
+          1. **下載與安裝 APK**：用舊 Android 7.0+ 手機點下方 **`P2PServiceApp-NodeR-Android.apk`** 下載並點擊開啟 → 若系統提示「不允許未知來源應用程式」，點 **「設定 → 允許這個來源」** 返回後按 **「安裝」**（若 Play 安全防護提示未經辨識開發者，選「更多詳情 → 仍要安裝」）。
+          2. **允許通知與關閉省電休眠**：開啟 **「P2P Node R 配對站」**，點 **「允許通知」**；再到手機「應用程式資訊 → 電池」改為 **「不受限制」**（小米／華為請同時開啟「自啟動」），插電連上店內 Wi-Fi。
+          3. **掃碼配對即可開工**：
+             - **預設「純中繼模式」**（約 5 MB 記憶體、不存私鑰）：老闆 Node B 掃左邊「👔 老闆配對 QR」→ 技師 Node A 掃右邊「💆 技師配對 QR」即完成配對！
+             - **「全開 (R+A+B) 免裝模式」**：點右上角切換並設老闆密碼，員工與老闆手機直接用原生相機掃 QR 開網頁即可記帳！
+             - 詳細排錯與路由器固定 IP 設定請見 **[`ANDROID_APK_INSTALL_GUIDE.md`](https://github.com/leoworld415/P2PServiceApp/blob/main/android-node-r/README.md)** 或點擊 App 右上角 **`?`** 查看內建教學。
+
+          ### ✨ v2.4.0 新增與改善亮點
+
+          1. **💬 WhatsApp / WeChat 收款短訊雙重對帳**：
+             - Node A 新增收款方式選擇（現金 / FPS / PayMe / 微信 / 支付寶 / 刷卡），建檔後一鍵發送附防偽對帳碼 (`CHK-XXXXXXXX`) 的收款短訊給老闆。
+             - Node B 老闆設定 WhatsApp / WeChat 後透過簽章目錄自動下發至全店；支援批次貼上短訊核銷，即時抓出**金額竄改**或**漏單未入帳**。
+          2. **📋 Node A 服務項目改為強制下拉列表選擇**：禁止手動亂打服務名稱，強制從老闆已簽章同步的價目表點選或下拉選單選擇，並自動連動標準時長、建議收費與回佣。
+          3. **🔒 配對後前後端鎖定 Node R 位址**：Node A 與 Node B 配對完成後自動封鎖中繼位址編輯（後端同步阻擋手動修改），直到重新掃碼對碼才解鎖。
+          4. **✨ 友善操作介面與機密收折**：測試 Node R 連線改為中文紅綠狀態卡（不再直出原始 JSON），配對頁的原始公鑰與 JSON 收納於進階摺疊選單。
+          5. **📱 Android APK 完整安裝指南 + 內建教學按鈕**：補齊 `android-node-r/README.md`、`docs/INSTALLATION.md`、Release 附件與 App 內建 `?` 教學彈窗。
           NOTES
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "$TAG - Android Node R QR Pairing Kiosk APK & All-Platform Rust Core" --notes-file /tmp/release_notes.md
+            gh release edit "$TAG" --title "$TAG - WhatsApp/WeChat Dual Reconcile, Hardened UX & Android APK Guide" --notes-file /tmp/release_notes.md
             gh release upload "$TAG" release-assets/* --clobber
           else
             gh release create "$TAG" release-assets/* \
-              --title "$TAG - Android Node R QR Pairing Kiosk APK & All-Platform Rust Core" \
+              --title "$TAG - WhatsApp/WeChat Dual Reconcile, Hardened UX & Android APK Guide" \
               --notes-file /tmp/release_notes.md
           fi

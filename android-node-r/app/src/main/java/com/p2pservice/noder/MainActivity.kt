@@ -88,9 +88,16 @@ class MainActivity : Activity() {
             }
         }
 
+        val helpBtn = Button(this).apply {
+            text = "?"
+            textSize = 12f
+            setOnClickListener { showInstallGuideDialog() }
+        }
+
         topBar.addView(statusLabel)
         topBar.addView(modeBtn)
         topBar.addView(reloadBtn)
+        topBar.addView(helpBtn)
 
         webView = WebView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -186,5 +193,27 @@ class MainActivity : Activity() {
                 .setNegativeButton("取消", null)
                 .show()
         }
+    }
+
+    private fun showInstallGuideDialog() {
+        val guide = """
+            1. 網路設定：請將此舊手機長插電源並連上店內 Wi-Fi（確認左上角顯示 192.168.x.x:8000，勿開行動數據或 VPN）。
+
+            2. 防休眠設定：請至手機「應用程式資訊 → 電池」將本 App 設為「不受限制」（小米／華為請同時開啟自啟動），避免半夜待機斷線。
+
+            3. 純中繼掃碼模式（預設 · 最安全）：
+               • 老闆在 Node B「裝置與配對」掃左邊「老闆配對 QR」。
+               • 技師在 Node A「裝置配對」掃右邊「技師配對 QR」，自動完成白名單與老闆公鑰綁定。
+
+            4. 全開(R+A+B) 免裝模式（免電腦）：
+               • 點右上角切換模式並設定 4 碼以上老闆密碼，老闆與技師手機直接掃 QR 開網頁即可記帳。
+
+            5. 升級提醒：日後更新新版 APK 請直接覆蓋安裝，勿先解除安裝，已配對資料會完整保留。
+        """.trimIndent()
+        AlertDialog.Builder(this)
+            .setTitle("📱 Android Node R 安裝與使用指南 (v2.4.0)")
+            .setMessage(guide)
+            .setPositiveButton("知道了", null)
+            .show()
     }
 }

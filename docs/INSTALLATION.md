@@ -4,12 +4,34 @@
 
 ---
 
-## 📱 方案 0（免電腦 · 零硬體成本）：舊 Android 手機變身 Node R 掃碼配對站
+## 📱 方案 0（免電腦 · 零硬體成本）：舊 Android 手機 APK 完整安裝教學
 
-家裡或抽屜有淘汰的 **舊 Android 手機（Android 7.0+ 即可）**？插上充電器、連上店內 Wi-Fi，30 秒變身 24/7 門市掃碼配對立牌：
-1. 在舊 Android 手機前往 GitHub **[Releases 最新版本](https://github.com/leoworld415/P2PServiceApp/releases/latest)** 下載並安裝 **`P2PServiceApp-NodeR-Android.apk`**。
-2. 打開 App，舊手機螢幕立即顯示 **「👔 老闆配對 QR」** 與 **「💆 技師配對 QR」** —— 老闆與技師分別掃描螢幕上的 QR Code 即可完成配對！（也可點右上角切換「單機全開免裝模式」，員工與老闆手機連 App 都不用裝！）
-3. 詳細操作說明請見 [`android-node-r/README.md`](../android-node-r/README.md)。
+家裡或抽屜有淘汰的 **舊 Android 手機（Android 7.0 / API 24 以上即可）**？插上充電器、連上店內 Wi-Fi，3 分鐘變身 24/7 門市零信任中繼與掃碼配對立牌（支援 64 位元 `arm64-v8a` 與老舊 32 位元 `armeabi-v7a`，純中繼僅佔 ~5 MB RAM）：
+
+### 第 1 步：下載並允許安裝未知來源 APK
+1. 在舊 Android 手機打開瀏覽器（Chrome），前往 GitHub **[Releases 最新版本](https://github.com/leoworld415/P2PServiceApp/releases/latest)**。
+2. 在頁面下方 **Assets** 點擊下載 **`P2PServiceApp-NodeR-Android.apk`**（若瀏覽器提示「檔案可能有害」，選 **「仍要下載」**）。
+3. 點擊下載完成的 APK：
+   - 若彈出「不允許安裝未知來源應用程式」→ 點 **「設定」** → 開啟 **「允許這個來源」** → 返回後點 **「安裝」**。
+   - 若出現 Google Play 安全防護提示「未經辨識的開發者」，點 **「更多詳情 → 仍要安裝」**。
+
+### 第 2 步：首次啟動與防休眠設定（重要！）
+1. 打開桌面上的 **「P2P Node R 配對站」** App；Android 13+ 若詢問通知權限，請選 **「允許」**（維持前景常駐服務不被系統回收）。
+2. **關閉此 App 的電池省電最佳化**，避免舊手機待機斷線：
+   - **Samsung / Pixel / 一般 Android**：長按 App 圖示 → **應用程式資訊** → **電池** → 設為 **「不受限制」**。
+   - **小米 / 紅米 / POCO**：應用程式資訊 → **省電策略** → 選 **「無限制」** 並開啟 **「自啟動」**。
+   - **OPPO / Vivo / 華為**：設定 → 電池 → 應用程式啟動管理 → 改為 **手動管理（允許自啟動與背景運行）**。
+3. 確認左上角已顯示店內 Wi-Fi 區網 IP（如 `Wi-Fi IP: 192.168.1.50:8000`），且畫面顯示 QR Code。
+
+### 第 3 步：選擇運作模式與掃碼配對
+- **預設模式「純中繼(Node R)」**（高安全性、舊手機不存私鑰）：
+  1. 老闆在 Node B「裝置與配對」掃描舊手機螢幕左邊的 **「👔 老闆配對 QR」** → 舊手機亮綠燈並自動將老闆公鑰整合進技師 QR。
+  2. 技師在 Node A「裝置配對」掃描舊手機螢幕右邊的 **「💆 技師配對 QR」** → 一次完成白名單加入並自動鎖定 Node R 位址與老闆公鑰。
+- **或點右上角切換「全開(R+A+B)」**（店內完全免電腦、員工手機免裝 App）：
+  1. 點右上角切換並設定 4 碼以上 **老闆密碼（Boss PIN）**。
+  2. 畫面切到 **「🌐 免裝 App 網頁掃碼」**，老闆與技師直接用手機相機掃 QR 開網頁，再點「加入主畫面」即可！
+
+> **升級新版 APK 不會遺失資料**：請**直接覆蓋安裝**新版 APK（勿先解除安裝舊版）。完整圖文排錯與路由器固定 IP 教學請見 **[`android-node-r/README.md`](../android-node-r/README.md)**。
 
 ---
 
@@ -136,7 +158,7 @@ python node-r/node_r.py serve \
 .\.venv\Scripts\python.exe -m pytest -v node-r\test_node_r.py tests\test_closed_loop.py
 ```
 
-預期結果：`25 passed`。
+預期結果：`30 passed`。
 
 </details>
 
@@ -209,4 +231,6 @@ Test-NetConnection -ComputerName 192.168.1.10 -Port 8000
 | 上傳時回傳 `401 device not registered` | 該技師尚未在老闆端登記白名單，請在 Node B「裝置與配對」貼上技師配對碼並核准。 |
 | 上傳時回傳 `403 client address not allowed` | 手機開啟了行動數據或 VPN，請關閉 VPN 並改連店內 Wi-Fi。 |
 | 上傳時回傳 `403 device revoked` | 該技師已被老闆撤銷權限；如需恢復請於 Node B 點選「恢復啟用」。 |
+| Android APK 顯示「無法安裝」或 Google Play 安全防護擋下 | 本專案為開源離線軟體，請先在手機設定開啟瀏覽器的「允許安裝未知來源應用程式」；若 Play 安全防護提示未經辨識開發者，點「更多詳情 → 仍要安裝」。 |
+| Android 舊手機放一晚之後隔天早上手機連不到 | 請將「P2P Node R 配對站」的電池省電策略改為「不受限制」（小米/華為另需開啟自啟動），並保持長插充電；建議於店內路由器設定 DHCP 固定 IP 綁定舊手機 MAC。 |
 | 想要清空全部測試資料重來 | 關閉三個黑色視窗，刪除資料夾中的 `data` 資料夾，再雙擊 `install_and_start_all.bat` 即可。 |
