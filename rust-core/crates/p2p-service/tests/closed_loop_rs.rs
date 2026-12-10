@@ -478,4 +478,86 @@ async fn test_rust_android_node_r_one_scan_qr_pairing_closed_loop() {
         .await
         .unwrap();
     assert_eq!(b_st["summary"]["total_revenue_cents"], 12000);
+
+    // 7. Dual-Channel WhatsApp / WeChat Reconciliation:
+    // Boss configures WhatsApp + publishes catalog -> Therapist syncs -> collects FPS payment -> Boss verifies SMS
+    http.post(format!("{b_url}/api/node-b/config"))
+        .json(&json!({ "boss_whatsapp": "+852 9123-4567", "boss_wechat": "boss_wx_888" }))
+        .send()
+        .await
+        .unwrap();
+    http.post(format!("{b_url}/api/node-b/catalog/publish"))
+        .send()
+        .await
+        .unwrap();
+    http.post(format!("{a_url}/api/node-a/sync"))
+        .send()
+        .await
+        .unwrap();
+
+    let r_pay: Value = http
+        .post(format!("{a_url}/api/node-a/records"))
+        .json(&json!({
+            "service_id": "SVC-OIL-90",
+            "service_name": "Aroma Oil (90m)",
+            "duration_minutes": 90,
+            "custom_price_cents": 18000,
+            "payment_method": "FPS",
+            "customer_confirmed": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rec_id = r_pay["record_id"].as_str().unwrap().to_string();
+    let r_msg = r_pay["receipt_message"].as_str().unwrap().to_string();
+    assert!(r_pay["whatsapp_url"].as_str().unwrap().starts_with("https://wa.me/85291234567?text="));
+
+    http.post(format!("{a_url}/api/node-a/records/{rec_id}/notify-sent"))
+        .json(&json!({ "channel": "WHATSAPP" }))
+        .send()
+        .await
+        .unwrap();
+    http.post(format!("{a_url}/api/node-a/sync")).send().await.unwrap();
+    http.post(format!("{b_url}/api/node-b/sync")).send().await.unwrap();
+
+    // Unsynced 3rd record to verify MISSING_IN_LEDGER detection
+    let r_unsynced: Value = http
+        .post(format!("{a_url}/api/node-a/records"))
+        .json(&json!({
+            "service_id": "SVC-FOOT-45",
+            "service_name": "Foot (45m)",
+            "duration_minutes": 45,
+            "custom_price_cents": 7500,
+            "payment_method": "CASH"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let tampered_msg = r_msg.replace("$180.00", "$100.00");
+    let combined_chat = format!(
+        "{}\n\n{}\n\n{}",
+        r_msg,
+        tampered_msg,
+        r_unsynced["receipt_message"].as_str().unwrap()
+    );
+    let rec_chk: Value = http
+        .post(format!("{b_url}/api/node-b/reconcile/sms"))
+        .json(&json!({ "text": combined_chat, "channel": "WHATSAPP" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rec_chk["parsed_count"], 3);
+    assert_eq!(rec_chk["matched_count"], 1);
+    assert_eq!(rec_chk["mismatched_count"], 1);
+    assert_eq!(rec_chk["missing_count"], 1);
 }

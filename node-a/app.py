@@ -184,6 +184,14 @@ def init_db(settings: NodeASettings) -> None:
             """
         )
 
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(local_records)").fetchall()}
+        if "payment_method" not in cols:
+            conn.execute("ALTER TABLE local_records ADD COLUMN payment_method TEXT DEFAULT 'CASH'")
+        if "receipt_sent_channel" not in cols:
+            conn.execute("ALTER TABLE local_records ADD COLUMN receipt_sent_channel TEXT DEFAULT ''")
+        if "receipt_sent_at" not in cols:
+            conn.execute("ALTER TABLE local_records ADD COLUMN receipt_sent_at TEXT")
+
         # Initialize identity keys if not present
         if not _get_cfg(conn, "sign_sk_hex"):
             sign_sk, verify_pub = generate_ed25519_keypair()
@@ -208,6 +216,9 @@ class ProfileUpdateRequest(BaseModel):
     device_id: str | None = Field(default=None, min_length=1, max_length=64)
     therapist_name: str | None = Field(default=None, min_length=1, max_length=120)
     relay_url: str | None = Field(default=None, min_length=4, max_length=256)
+    boss_whatsapp: str | None = Field(default=None, max_length=40)
+    boss_wechat: str | None = Field(default=None, max_length=80)
+    preferred_notify_channel: str | None = Field(default=None, max_length=20)
 
 
 class ImportBossPairingRequest(BaseModel):
@@ -234,9 +245,68 @@ class CreateRecordRequest(BaseModel):
     duration_minutes: int = Field(..., ge=0, le=1440)
     custom_price_cents: int
     estimated_commission_cents: int | None = None
+    payment_method: str = Field(default="CASH", max_length=24)
     note: str = Field(default="", max_length=500)
     customer_confirmed: bool = False
     client_timestamp: str | None = None  # optional override for testing
+
+
+class MarkNotifySentRequest(BaseModel):
+    channel: str = Field(default="WHATSAPP", max_length=24)
+
+
+PAYMENT_METHOD_LABELS = {
+    "CASH": "現金 CASH",
+    "FPS": "轉數快 FPS",
+    "PAYME": "PayMe",
+    "WECHAT_PAY": "微信支付 WeChat Pay",
+    "ALIPAY": "支付寶 Alipay",
+    "CARD": "刷卡 Card",
+    "OTHER": "其他 Other",
+}
+
+
+def _clean_phone_digits(raw: str) -> str:
+    return "".join(ch for ch in (raw or "") if ch.isdigit())
+
+
+def _build_dual_receipt(
+    *,
+    record_id: str,
+    seq_no: int,
+    record_hash: str,
+    record_type: str,
+    service_name: str,
+    custom_price_cents: int,
+    payment_method: str,
+    note: str,
+    client_timestamp: str,
+    therapist_name: str,
+    device_id: str,
+    boss_whatsapp: str,
+) -> tuple[str, str, str]:
+    verify_code = f"CHK-{record_hash[:8].upper()}"
+    amt = f"${custom_price_cents / 100:.2f}"
+    pm_up = (payment_method or "CASH").upper()
+    pm_label = PAYMENT_METHOD_LABELS.get(pm_up, pm_up)
+    header = "💰【收款雙重對帳通知】" if record_type == "SERVICE" else "↩️【沖銷單雙重對帳通知】"
+    lines = [
+        header,
+        f"技師：{therapist_name} ({device_id})",
+        f"項目：{service_name}",
+        f"實收：{amt}（{pm_label}）",
+        f"序號：#{seq_no}",
+        f"單號：{record_id}",
+        f"對帳碼：{verify_code}",
+        f"時間：{client_timestamp[:19].replace('T', ' ')}",
+    ]
+    if note:
+        lines.append(f"備註：{note}")
+    msg = "\n".join(lines)
+    digits = _clean_phone_digits(boss_whatsapp)
+    wa_base = f"https://wa.me/{digits}" if digits else "https://wa.me/"
+    wa_url = f"{wa_base}?text={quote(msg, safe='')}"
+    return verify_code, msg, wa_url
 
 
 def _make_client(settings: NodeASettings) -> httpx.Client:
@@ -315,33 +385,59 @@ def create_app(settings: NodeASettings | None = None) -> FastAPI:
     def get_state(request: Request) -> dict[str, Any]:
         current: NodeASettings = request.app.state.settings
         with connect(current.db_path) as conn:
-            records = [
-                {
-                    "record_id": r["record_id"],
-                    "seq_no": r["seq_no"],
-                    "prev_hash": r["prev_hash"],
-                    "record_hash": r["record_hash"],
-                    "catalog_version": r["catalog_version"],
-                    "record_type": r["record_type"],
-                    "reversal_target_id": r["reversal_target_id"],
-                    "service_id": r["service_id"],
-                    "service_name": r["service_name"],
-                    "duration_minutes": r["duration_minutes"],
-                    "custom_price_cents": r["custom_price_cents"],
-                    "estimated_commission_cents": r["estimated_commission_cents"],
-                    "note": r["note"],
-                    "client_timestamp": r["client_timestamp"],
-                    "customer_confirmed_at": r["customer_confirmed_at"],
-                    "is_relayed": bool(r["is_relayed"]),
-                    "relay_id": r["relay_id"],
-                    "relay_status": r["relay_status"],
-                    "relay_received_at": r["relay_received_at"],
-                    "relay_receipt_sig": r["relay_receipt_sig"],
-                }
-                for r in conn.execute(
-                    "SELECT * FROM local_records ORDER BY seq_no DESC"
-                ).fetchall()
-            ]
+            dev_id_cur = _get_cfg(conn, "device_id")
+            t_name_cur = _get_cfg(conn, "therapist_name")
+            boss_wa = _get_cfg(conn, "boss_whatsapp", "")
+            boss_wc = _get_cfg(conn, "boss_wechat", "")
+            pref_chan = _get_cfg(conn, "preferred_notify_channel", "WHATSAPP")
+
+            records = []
+            for r in conn.execute("SELECT * FROM local_records ORDER BY seq_no DESC").fetchall():
+                pm = r["payment_method"] or "CASH"
+                vcode, rmsg, wa_url = _build_dual_receipt(
+                    record_id=r["record_id"],
+                    seq_no=r["seq_no"],
+                    record_hash=r["record_hash"],
+                    record_type=r["record_type"],
+                    service_name=r["service_name"],
+                    custom_price_cents=r["custom_price_cents"],
+                    payment_method=pm,
+                    note=r["note"] or "",
+                    client_timestamp=r["client_timestamp"],
+                    therapist_name=t_name_cur,
+                    device_id=dev_id_cur,
+                    boss_whatsapp=boss_wa,
+                )
+                records.append(
+                    {
+                        "record_id": r["record_id"],
+                        "seq_no": r["seq_no"],
+                        "prev_hash": r["prev_hash"],
+                        "record_hash": r["record_hash"],
+                        "verify_code": vcode,
+                        "catalog_version": r["catalog_version"],
+                        "record_type": r["record_type"],
+                        "reversal_target_id": r["reversal_target_id"],
+                        "service_id": r["service_id"],
+                        "service_name": r["service_name"],
+                        "duration_minutes": r["duration_minutes"],
+                        "custom_price_cents": r["custom_price_cents"],
+                        "estimated_commission_cents": r["estimated_commission_cents"],
+                        "payment_method": pm,
+                        "note": r["note"],
+                        "client_timestamp": r["client_timestamp"],
+                        "customer_confirmed_at": r["customer_confirmed_at"],
+                        "is_relayed": bool(r["is_relayed"]),
+                        "relay_id": r["relay_id"],
+                        "relay_status": r["relay_status"],
+                        "relay_received_at": r["relay_received_at"],
+                        "relay_receipt_sig": r["relay_receipt_sig"],
+                        "receipt_sent_channel": r["receipt_sent_channel"] or "",
+                        "receipt_sent_at": r["receipt_sent_at"],
+                        "receipt_message": rmsg,
+                        "whatsapp_url": wa_url,
+                    }
+                )
             catalog = [
                 dict(r)
                 for r in conn.execute(
@@ -387,6 +483,9 @@ def create_app(settings: NodeASettings | None = None) -> FastAPI:
                     "catalog_version": int(_get_cfg(conn, "catalog_version", "0")),
                     "clock_offset": int(_get_cfg(conn, "clock_offset", "0")),
                     "can_change_device_id": len(records) == 0,
+                    "boss_whatsapp": boss_wa,
+                    "boss_wechat": boss_wc,
+                    "preferred_notify_channel": pref_chan,
                 },
                 "pairing": {
                     "payload": pairing,
@@ -431,6 +530,14 @@ def create_app(settings: NodeASettings | None = None) -> FastAPI:
                 _set_cfg(conn, "therapist_name", req.therapist_name.strip())
             if req.relay_url is not None:
                 _set_cfg(conn, "relay_url", req.relay_url.strip().rstrip("/"))
+            if req.boss_whatsapp is not None:
+                _set_cfg(conn, "boss_whatsapp", req.boss_whatsapp.strip())
+            if req.boss_wechat is not None:
+                _set_cfg(conn, "boss_wechat", req.boss_wechat.strip())
+            if req.preferred_notify_channel is not None:
+                ch = req.preferred_notify_channel.strip().upper()
+                if ch in {"WHATSAPP", "WECHAT", "BOTH"}:
+                    _set_cfg(conn, "preferred_notify_channel", ch)
         return {"status": "success"}
 
     @app.post("/api/node-a/pairing/import-boss")
@@ -598,6 +705,7 @@ def create_app(settings: NodeASettings | None = None) -> FastAPI:
             record_id = f"REC-{device_id}-{seq_no:05d}-{uuid.uuid4().hex[:6].upper()}"
             now_iso = req.client_timestamp or datetime.now(timezone.utc).isoformat()
             confirmed_at = now_iso if req.customer_confirmed else None
+            pm_clean = (req.payment_method or "CASH").strip().upper()[:24] or "CASH"
 
             payload = {
                 "record_id": record_id,
@@ -612,6 +720,7 @@ def create_app(settings: NodeASettings | None = None) -> FastAPI:
                 "duration_minutes": int(req.duration_minutes),
                 "custom_price_cents": price_cents,
                 "estimated_commission_cents": est_comm,
+                "payment_method": pm_clean,
                 "note": req.note.strip(),
                 "client_timestamp": now_iso,
                 "customer_confirmed_at": confirmed_at,
@@ -634,10 +743,10 @@ def create_app(settings: NodeASettings | None = None) -> FastAPI:
                     record_id, seq_no, prev_hash, record_hash, catalog_version,
                     record_type, reversal_target_id, service_id, service_name,
                     duration_minutes, custom_price_cents, estimated_commission_cents,
-                    note, client_timestamp, customer_confirmed_at,
+                    payment_method, note, client_timestamp, customer_confirmed_at,
                     canonical_bytes, encrypted_envelope, is_relayed, relay_status
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'local')
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'local')
                 """,
                 (
                     record_id,
@@ -652,6 +761,7 @@ def create_app(settings: NodeASettings | None = None) -> FastAPI:
                     int(req.duration_minutes),
                     price_cents,
                     est_comm,
+                    pm_clean,
                     req.note.strip(),
                     now_iso,
                     confirmed_at,
@@ -659,14 +769,56 @@ def create_app(settings: NodeASettings | None = None) -> FastAPI:
                     envelope_bytes,
                 ),
             )
+            boss_wa = _get_cfg(conn, "boss_whatsapp", "")
+            boss_wc = _get_cfg(conn, "boss_wechat", "")
+            t_name_cur = _get_cfg(conn, "therapist_name", device_id)
+
+        verify_code, receipt_msg, wa_url = _build_dual_receipt(
+            record_id=record_id,
+            seq_no=seq_no,
+            record_hash=record_hash,
+            record_type=rec_type,
+            service_name=req.service_name.strip(),
+            custom_price_cents=price_cents,
+            payment_method=pm_clean,
+            note=req.note.strip(),
+            client_timestamp=now_iso,
+            therapist_name=t_name_cur,
+            device_id=device_id,
+            boss_whatsapp=boss_wa,
+        )
 
         return {
             "status": "success",
             "record_id": record_id,
             "seq_no": seq_no,
             "record_hash": record_hash,
+            "verify_code": verify_code,
+            "payment_method": pm_clean,
             "estimated_commission_cents": est_comm,
+            "receipt_message": receipt_msg,
+            "whatsapp_url": wa_url,
+            "boss_whatsapp": boss_wa,
+            "boss_wechat": boss_wc,
         }
+
+    @app.post("/api/node-a/records/{record_id}/notify-sent")
+    def mark_notify_sent(
+        record_id: str, req: MarkNotifySentRequest, request: Request
+    ) -> dict[str, Any]:
+        current: NodeASettings = request.app.state.settings
+        ch = (req.channel or "WHATSAPP").strip().upper()
+        if ch not in {"WHATSAPP", "WECHAT", "SHARE"}:
+            raise HTTPException(status_code=400, detail="channel must be WHATSAPP, WECHAT, or SHARE")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with connect(current.db_path) as conn:
+            cur = conn.execute(
+                "UPDATE local_records SET receipt_sent_channel = ?, receipt_sent_at = ? WHERE record_id = ?",
+                (ch, now_iso, record_id),
+            )
+            if cur.rowcount == 0:
+                raise HTTPException(status_code=404, detail="Record not found")
+        return {"status": "success", "record_id": record_id, "channel": ch, "sent_at": now_iso}
 
     @app.get("/api/node-a/health-relay")
     def probe_relay(request: Request) -> dict[str, Any]:
@@ -850,6 +1002,10 @@ def create_app(settings: NodeASettings | None = None) -> FastAPI:
                                     ),
                                 )
                             _set_cfg(conn, "catalog_version", str(new_ver))
+                            if cat_obj.get("boss_whatsapp"):
+                                _set_cfg(conn, "boss_whatsapp", str(cat_obj["boss_whatsapp"]).strip())
+                            if cat_obj.get("boss_wechat"):
+                                _set_cfg(conn, "boss_wechat", str(cat_obj["boss_wechat"]).strip())
                             report["catalog_updated"] = True
                             report["catalog_version"] = new_ver
 

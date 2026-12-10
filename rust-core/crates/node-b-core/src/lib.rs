@@ -138,6 +138,18 @@ pub fn set_cfg(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()
     Ok(())
 }
 
+fn ensure_column(conn: &Connection, table: &str, col: &str, def: &str) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|x| x.ok())
+        .any(|c| c == col);
+    if !exists {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {def}"), [])?;
+    }
+    Ok(())
+}
+
 fn apply_boss_keys(conn: &Connection, phrase: &str) -> Result<(), String> {
     let keys = derive_boss_keys_from_mnemonic(phrase).map_err(|e| e.to_string())?;
     set_cfg(conn, "mnemonic", &keys.mnemonic).map_err(|e| e.to_string())?;
@@ -217,6 +229,11 @@ pub fn init_db(settings: &NodeBSettings) -> rusqlite::Result<()> {
             updated_at TEXT DEFAULT CURRENT_TIMESTAMP
         );",
     )?;
+
+    ensure_column(&conn, "master_ledger", "payment_method", "TEXT DEFAULT 'CASH'")?;
+    ensure_column(&conn, "master_ledger", "dual_reconciled_at", "TEXT")?;
+    ensure_column(&conn, "master_ledger", "dual_reconciled_channel", "TEXT DEFAULT ''")?;
+    ensure_column(&conn, "master_ledger", "dual_reconcile_note", "TEXT DEFAULT ''")?;
 
     if get_cfg(&conn, "mnemonic", "").is_empty() {
         let phrase = generate_boss_mnemonic();
@@ -609,6 +626,119 @@ struct BossConfigReq {
     shop_name: Option<String>,
     relay_url: Option<String>,
     boss_device_id: Option<String>,
+    boss_whatsapp: Option<String>,
+    boss_wechat: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MarkReconcileReq {
+    record_id: String,
+    #[serde(default = "default_wa_channel")]
+    channel: String,
+    #[serde(default = "default_true")]
+    reconciled: bool,
+    #[serde(default)]
+    note: String,
+}
+fn default_wa_channel() -> String {
+    "WHATSAPP".to_string()
+}
+
+#[derive(Deserialize)]
+struct SmsReconcileReq {
+    text: String,
+    #[serde(default = "default_wa_channel")]
+    channel: String,
+}
+
+struct ParsedSmsItem {
+    record_id: String,
+    verify_code: String,
+    sms_amount_cents: Option<i64>,
+}
+
+fn parse_amount_cents_from_chunk(chunk: &str) -> Option<i64> {
+    let bytes = chunk.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'$' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            let start = j;
+            if j < bytes.len() && bytes[j] == b'-' {
+                j += 1;
+            }
+            let mut has_digit = false;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+                if bytes[j].is_ascii_digit() {
+                    has_digit = true;
+                }
+                j += 1;
+            }
+            if has_digit {
+                if let Ok(val) = chunk[start..j].parse::<f64>() {
+                    return Some((val * 100.0).round() as i64);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_chk_from_chunk(chunk: &str) -> String {
+    if let Some(pos) = chunk.find("CHK-") {
+        let rest = &chunk[pos + 4..];
+        let code: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_hexdigit())
+            .take(16)
+            .collect();
+        if code.len() >= 6 {
+            return format!("CHK-{}", code.to_ascii_uppercase());
+        }
+    }
+    String::new()
+}
+
+fn parse_sms_receipts(raw: &str) -> Vec<ParsedSmsItem> {
+    let mut positions: Vec<(usize, usize, String)> = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(rel) = raw[search_from..].find("REC-") {
+        let start = search_from + rel;
+        let rest = &raw[start..];
+        let id: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .take(80)
+            .collect();
+        let end = start + id.len();
+        if id.len() >= 7 {
+            positions.push((start, end, id));
+        }
+        search_from = end.max(start + 4);
+    }
+    let mut out = Vec::new();
+    for (idx, (start, end, rec_id)) in positions.iter().enumerate() {
+        let min_bound = if idx == 0 { 0 } else { positions[idx - 1].1 };
+        let max_bound = if idx + 1 == positions.len() { raw.len() } else { positions[idx + 1].0 };
+        // Snap byte offsets safely to UTF-8 char boundaries
+        let mut lo = start.saturating_sub(260).max(min_bound);
+        while lo > 0 && !raw.is_char_boundary(lo) {
+            lo -= 1;
+        }
+        let mut hi = (end + 220).min(max_bound);
+        while hi < raw.len() && !raw.is_char_boundary(hi) {
+            hi += 1;
+        }
+        let chunk = &raw[lo..hi];
+        out.push(ParsedSmsItem {
+            record_id: rec_id.clone(),
+            verify_code: parse_chk_from_chunk(chunk),
+            sms_amount_cents: parse_amount_cents_from_chunk(chunk),
+        });
+    }
+    out
 }
 
 #[derive(Deserialize)]
@@ -807,19 +937,25 @@ async fn get_state(State(state): State<Arc<AppState>>) -> Response {
     let pairing_json = serde_json::to_string(&pairing_payload).unwrap_or_default();
 
     let ledger: Vec<Value> = conn
-        .prepare("SELECT record_id, device_id, therapist_name, seq_no, prev_hash, record_hash, catalog_version, record_type, reversal_target_id, service_id, service_name, duration_minutes, custom_price_cents, applied_commission_bps, commission_due_cents, note, client_timestamp, customer_confirmed_at, relay_id, relay_received_at, relay_sig, audit_flags, imported_at FROM master_ledger ORDER BY imported_at DESC, seq_no DESC LIMIT 500")
+        .prepare("SELECT record_id, device_id, therapist_name, seq_no, prev_hash, record_hash, catalog_version, record_type, reversal_target_id, service_id, service_name, duration_minutes, custom_price_cents, applied_commission_bps, commission_due_cents, note, client_timestamp, customer_confirmed_at, relay_id, relay_received_at, relay_sig, audit_flags, imported_at, COALESCE(payment_method, 'CASH'), dual_reconciled_at, COALESCE(dual_reconciled_channel, ''), COALESCE(dual_reconcile_note, '') FROM master_ledger ORDER BY imported_at DESC, seq_no DESC LIMIT 500")
         .ok()
         .and_then(|mut s| {
             s.query_map([], |r| {
                 let flags_raw: String = r.get::<_, Option<String>>(21)?.unwrap_or_else(|| "[]".into());
                 let flags: Vec<String> = serde_json::from_str(&flags_raw).unwrap_or_default();
+                let rhash: String = r.get(5)?;
+                let vcode = format!(
+                    "CHK-{}",
+                    rhash.chars().take(8).collect::<String>().to_ascii_uppercase()
+                );
                 Ok(json!({
                     "record_id": r.get::<_, String>(0)?,
                     "device_id": r.get::<_, String>(1)?,
                     "therapist_name": r.get::<_, String>(2)?,
                     "seq_no": r.get::<_, i64>(3)?,
                     "prev_hash": r.get::<_, String>(4)?,
-                    "record_hash": r.get::<_, String>(5)?,
+                    "record_hash": rhash,
+                    "verify_code": vcode,
                     "catalog_version": r.get::<_, i64>(6)?,
                     "record_type": r.get::<_, String>(7)?,
                     "reversal_target_id": r.get::<_, Option<String>>(8)?,
@@ -837,6 +973,10 @@ async fn get_state(State(state): State<Arc<AppState>>) -> Response {
                     "relay_sig": r.get::<_, String>(20)?,
                     "audit_flags": flags,
                     "imported_at": r.get::<_, String>(22)?,
+                    "payment_method": r.get::<_, String>(23)?,
+                    "dual_reconciled_at": r.get::<_, Option<String>>(24)?,
+                    "dual_reconciled_channel": r.get::<_, String>(25)?,
+                    "dual_reconcile_note": r.get::<_, String>(26)?,
                 }))
             })
             .ok()
@@ -845,17 +985,19 @@ async fn get_state(State(state): State<Arc<AppState>>) -> Response {
         .unwrap_or_default();
 
     // Full-table SQL aggregation (never truncated by UI LIMIT 500 / LIMIT 200)
-    let (total_records_all, total_orders, total_rev, total_comm): (i64, i64, i64, i64) = conn
+    let (total_records_all, total_orders, total_rev, total_comm, reconciled_cnt, unreconciled_svc): (i64, i64, i64, i64, i64, i64) = conn
         .query_row(
             "SELECT COUNT(*),
                     COALESCE(SUM(CASE WHEN record_type = 'SERVICE' THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(custom_price_cents), 0),
-                    COALESCE(SUM(commission_due_cents), 0)
+                    COALESCE(SUM(commission_due_cents), 0),
+                    COALESCE(SUM(CASE WHEN dual_reconciled_at IS NOT NULL THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN record_type = 'SERVICE' AND dual_reconciled_at IS NULL THEN 1 ELSE 0 END), 0)
              FROM master_ledger",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
-        .unwrap_or((0, 0, 0, 0));
+        .unwrap_or((0, 0, 0, 0, 0, 0));
 
     let mut audit_counts: HashMap<String, i64> = HashMap::new();
     if let Ok(mut s) = conn.prepare("SELECT audit_flags FROM master_ledger WHERE audit_flags IS NOT NULL AND audit_flags != '[]'") {
@@ -986,6 +1128,8 @@ async fn get_state(State(state): State<Arc<AppState>>) -> Response {
             "clock_offset": get_cfg(&conn, "clock_offset", "0").parse::<i64>().unwrap_or(0),
             "relay_clock_anomaly": get_cfg(&conn, "relay_clock_anomaly", "0") == "1",
             "pin_enabled": pin_enabled,
+            "boss_whatsapp": get_cfg(&conn, "boss_whatsapp", ""),
+            "boss_wechat": get_cfg(&conn, "boss_wechat", ""),
             "bootstrap_cli": bootstrap_cmd,
             "engine": "rust-core-2.1"
         },
@@ -1004,6 +1148,8 @@ async fn get_state(State(state): State<Arc<AppState>>) -> Response {
             "active_therapists": active_therapists,
             "audit_counts": audit_counts,
             "total_alerts": total_alerts,
+            "dual_reconciled_count": reconciled_cnt,
+            "unreconciled_service_count": unreconciled_svc,
         },
         "therapists": therapists,
         "ledger": ledger,
@@ -1030,7 +1176,147 @@ async fn update_config(
     if let Some(d) = req.boss_device_id {
         let _ = set_cfg(&conn, "boss_device_id", d.trim());
     }
+    if let Some(wa) = req.boss_whatsapp {
+        let _ = set_cfg(&conn, "boss_whatsapp", wa.trim());
+    }
+    if let Some(wc) = req.boss_wechat {
+        let _ = set_cfg(&conn, "boss_wechat", wc.trim());
+    }
     Json(json!({ "status": "success" })).into_response()
+}
+
+async fn mark_dual_reconcile(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<MarkReconcileReq>,
+) -> Response {
+    let ch = req.channel.trim().to_ascii_uppercase();
+    if !matches!(ch.as_str(), "WHATSAPP" | "WECHAT" | "MANUAL") {
+        return json_err(StatusCode::BAD_REQUEST, "channel must be WHATSAPP, WECHAT, or MANUAL");
+    }
+    let now_iso: Option<String> = if req.reconciled { Some(Utc::now().to_rfc3339()) } else { None };
+    let ch_val = if req.reconciled { ch.clone() } else { String::new() };
+    let conn = match open_conn(&state.settings.db_path) {
+        Ok(c) => c,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let updated = conn
+        .execute(
+            "UPDATE master_ledger SET dual_reconciled_at = ?1, dual_reconciled_channel = ?2, dual_reconcile_note = ?3 WHERE record_id = ?4",
+            params![now_iso, ch_val, req.note.trim(), req.record_id.trim()],
+        )
+        .unwrap_or(0);
+    if updated == 0 {
+        return json_err(StatusCode::NOT_FOUND, "Record not found in master_ledger");
+    }
+    Json(json!({
+        "status": "success",
+        "record_id": req.record_id.trim(),
+        "reconciled": req.reconciled,
+        "channel": ch_val,
+    }))
+    .into_response()
+}
+
+async fn reconcile_sms_batch(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SmsReconcileReq>,
+) -> Response {
+    let ch_raw = req.channel.trim().to_ascii_uppercase();
+    let ch = if ch_raw == "WECHAT" { "WECHAT" } else { "WHATSAPP" };
+    let parsed = parse_sms_receipts(&req.text);
+    if parsed.is_empty() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "No receipt records (REC-...) found in pasted WhatsApp/WeChat message",
+        );
+    }
+    let conn = match open_conn(&state.settings.db_path) {
+        Ok(c) => c,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let now_iso = Utc::now().to_rfc3339();
+    let mut matched: Vec<Value> = Vec::new();
+    let mut mismatched: Vec<Value> = Vec::new();
+    let mut missing_in_ledger: Vec<Value> = Vec::new();
+
+    for entry in &parsed {
+        let row: Option<(String, i64, String, i64)> = conn
+            .query_row(
+                "SELECT therapist_name, seq_no, record_hash, custom_price_cents FROM master_ledger WHERE record_id = ?1",
+                params![entry.record_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+
+        let Some((t_name, seq_no, rhash, expected_cents)) = row else {
+            missing_in_ledger.push(json!({
+                "record_id": entry.record_id,
+                "verify_code": entry.verify_code,
+                "sms_amount_cents": entry.sms_amount_cents,
+                "reason": "NOT_SYNCED_OR_MISSING",
+            }));
+            continue;
+        };
+
+        let expected_code = format!(
+            "CHK-{}",
+            rhash.chars().take(8).collect::<String>().to_ascii_uppercase()
+        );
+        let mut reasons: Vec<String> = Vec::new();
+        if !entry.verify_code.is_empty() && entry.verify_code != expected_code {
+            reasons.push(format!(
+                "verify_code mismatch (SMS={} vs Ledger={})",
+                entry.verify_code, expected_code
+            ));
+        }
+        if let Some(sms_c) = entry.sms_amount_cents {
+            if sms_c != expected_cents {
+                reasons.push(format!(
+                    "amount mismatch (SMS=${:.2} vs Ledger=${:.2})",
+                    sms_c as f64 / 100.0,
+                    expected_cents as f64 / 100.0
+                ));
+            }
+        }
+        if !reasons.is_empty() {
+            mismatched.push(json!({
+                "record_id": entry.record_id,
+                "therapist_name": t_name,
+                "seq_no": seq_no,
+                "expected_code": expected_code,
+                "sms_code": entry.verify_code,
+                "expected_amount_cents": expected_cents,
+                "sms_amount_cents": entry.sms_amount_cents,
+                "reasons": reasons,
+            }));
+        } else {
+            let note = format!("Verified via {ch} ({expected_code})");
+            let _ = conn.execute(
+                "UPDATE master_ledger SET dual_reconciled_at = ?1, dual_reconciled_channel = ?2, dual_reconcile_note = ?3 WHERE record_id = ?4",
+                params![now_iso, ch, note, entry.record_id],
+            );
+            matched.push(json!({
+                "record_id": entry.record_id,
+                "therapist_name": t_name,
+                "seq_no": seq_no,
+                "verify_code": expected_code,
+                "amount_cents": expected_cents,
+            }));
+        }
+    }
+
+    Json(json!({
+        "status": "success",
+        "parsed_count": parsed.len(),
+        "matched_count": matched.len(),
+        "mismatched_count": mismatched.len(),
+        "missing_count": missing_in_ledger.len(),
+        "matched": matched,
+        "mismatched": mismatched,
+        "missing_in_ledger": missing_in_ledger,
+    }))
+    .into_response()
 }
 
 async fn boss_claim_relay_pairing(
@@ -1474,16 +1760,22 @@ async fn sync_from_relay(State(state): State<Arc<AppState>>) -> Response {
                 (3000, fallback)
             };
 
+            let pm_in = p["payment_method"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_ascii_uppercase())
+                .unwrap_or_else(|| "CASH".to_string());
+
             let rows_inserted = conn
                 .execute(
                     "INSERT OR IGNORE INTO master_ledger (
                         record_id, device_id, therapist_name, seq_no, prev_hash, record_hash,
                         catalog_version, record_type, reversal_target_id, service_id,
                         service_name, duration_minutes, custom_price_cents,
-                        applied_commission_bps, commission_due_cents, note,
+                        applied_commission_bps, commission_due_cents, payment_method, note,
                         client_timestamp, customer_confirmed_at,
                         relay_id, relay_received_at, relay_sig, audit_flags
-                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,'[]')",
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,'[]')",
                     params![
                         p["record_id"].as_str().unwrap_or(outer_rec_id),
                         outer_dev,
@@ -1500,6 +1792,7 @@ async fn sync_from_relay(State(state): State<Arc<AppState>>) -> Response {
                         price_cents,
                         applied_bps,
                         comm_due,
+                        pm_in,
                         p["note"].as_str().unwrap_or(""),
                         p["client_timestamp"].as_str().unwrap_or(""),
                         p["customer_confirmed_at"].as_str(),
@@ -1638,6 +1931,8 @@ async fn publish_catalog(State(state): State<Arc<AppState>>) -> Response {
         let payload_obj = json!({
             "version": new_ver,
             "published_at": Utc::now().to_rfc3339(),
+            "boss_whatsapp": get_cfg(&conn, "boss_whatsapp", ""),
+            "boss_wechat": get_cfg(&conn, "boss_wechat", ""),
             "services": services,
         });
         let canonical = match jcs_canonicalize(&payload_obj) {
@@ -2266,6 +2561,8 @@ pub fn create_router(settings: NodeBSettings) -> Router {
         .route("/api/node-b/auth/set-pin", post(auth_set_pin))
         .route("/api/node-b/state", get(get_state))
         .route("/api/node-b/config", post(update_config))
+        .route("/api/node-b/reconcile/mark", post(mark_dual_reconcile))
+        .route("/api/node-b/reconcile/sms", post(reconcile_sms_batch))
         .route("/api/node-b/pairing/claim-relay", post(boss_claim_relay_pairing))
         .route("/api/node-b/devices/register", post(register_therapist))
         .route("/api/node-b/devices/:device_id/status", post(set_device_status))

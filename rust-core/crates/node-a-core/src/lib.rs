@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::{
-    extract::State,
+    extract::{Path as AxumPath, State},
     http::{header, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -121,6 +121,100 @@ pub fn set_cfg(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()
     Ok(())
 }
 
+fn ensure_column(conn: &Connection, table: &str, col: &str, def: &str) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|x| x.ok())
+        .any(|c| c == col);
+    if !exists {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {def}"), [])?;
+    }
+    Ok(())
+}
+
+fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
+fn pm_label(pm: &str) -> &str {
+    match pm {
+        "CASH" => "現金 CASH",
+        "FPS" => "轉數快 FPS",
+        "PAYME" => "PayMe",
+        "WECHAT_PAY" => "微信支付 WeChat Pay",
+        "ALIPAY" => "支付寶 Alipay",
+        "CARD" => "刷卡 Card",
+        "OTHER" => "其他 Other",
+        other => other,
+    }
+}
+
+fn build_dual_receipt(
+    record_id: &str,
+    seq_no: i64,
+    record_hash: &str,
+    record_type: &str,
+    service_name: &str,
+    custom_price_cents: i64,
+    payment_method: &str,
+    note: &str,
+    client_timestamp: &str,
+    therapist_name: &str,
+    device_id: &str,
+    boss_whatsapp: &str,
+) -> (String, String, String) {
+    let prefix: String = record_hash.chars().take(8).collect::<String>().to_ascii_uppercase();
+    let verify_code = format!("CHK-{prefix}");
+    let sign = if custom_price_cents < 0 { "-" } else { "" };
+    let abs_c = custom_price_cents.abs();
+    let amt = format!("{sign}${}.{:02}", abs_c / 100, abs_c % 100);
+    let pm_up = if payment_method.is_empty() {
+        "CASH".to_string()
+    } else {
+        payment_method.to_ascii_uppercase()
+    };
+    let header = if record_type == "SERVICE" {
+        "💰【收款雙重對帳通知】"
+    } else {
+        "↩️【沖銷單雙重對帳通知】"
+    };
+    let ts_short: String = client_timestamp.chars().take(19).collect::<String>().replace('T', " ");
+    let mut lines = vec![
+        header.to_string(),
+        format!("技師：{therapist_name} ({device_id})"),
+        format!("項目：{service_name}"),
+        format!("實收：{amt}（{}）", pm_label(&pm_up)),
+        format!("序號：#{seq_no}"),
+        format!("單號：{record_id}"),
+        format!("對帳碼：{verify_code}"),
+        format!("時間：{ts_short}"),
+    ];
+    if !note.is_empty() {
+        lines.push(format!("備註：{note}"));
+    }
+    let msg = lines.join("\n");
+    let digits: String = boss_whatsapp.chars().filter(|c| c.is_ascii_digit()).collect();
+    let wa_base = if digits.is_empty() {
+        "https://wa.me/".to_string()
+    } else {
+        format!("https://wa.me/{digits}")
+    };
+    let wa_url = format!("{wa_base}?text={}", pct_encode(&msg));
+    (verify_code, msg, wa_url)
+}
+
 pub fn init_db(settings: &NodeASettings) -> rusqlite::Result<()> {
     let conn = open_conn(&settings.db_path)?;
     conn.execute_batch(
@@ -176,6 +270,10 @@ pub fn init_db(settings: &NodeASettings) -> rusqlite::Result<()> {
             catalog_version INTEGER NOT NULL
         );",
     )?;
+
+    ensure_column(&conn, "local_records", "payment_method", "TEXT DEFAULT 'CASH'")?;
+    ensure_column(&conn, "local_records", "receipt_sent_channel", "TEXT DEFAULT ''")?;
+    ensure_column(&conn, "local_records", "receipt_sent_at", "TEXT")?;
 
     if get_cfg(&conn, "sign_sk_hex", "").is_empty() {
         let (sign_sk, verify_pub) = generate_ed25519_keypair();
@@ -319,6 +417,9 @@ struct ProfileUpdateReq {
     device_id: Option<String>,
     therapist_name: Option<String>,
     relay_url: Option<String>,
+    boss_whatsapp: Option<String>,
+    boss_wechat: Option<String>,
+    preferred_notify_channel: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -349,6 +450,8 @@ struct CreateRecordReq {
     duration_minutes: i64,
     custom_price_cents: i64,
     estimated_commission_cents: Option<i64>,
+    #[serde(default = "default_cash_pm")]
+    payment_method: String,
     #[serde(default)]
     note: String,
     #[serde(default)]
@@ -357,6 +460,18 @@ struct CreateRecordReq {
 }
 fn default_service_type() -> String {
     "SERVICE".to_string()
+}
+fn default_cash_pm() -> String {
+    "CASH".to_string()
+}
+
+#[derive(Deserialize)]
+struct MarkNotifySentReq {
+    #[serde(default = "default_wa_chan")]
+    channel: String,
+}
+fn default_wa_chan() -> String {
+    "WHATSAPP".to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -369,32 +484,67 @@ async fn get_state(State(state): State<Arc<AppState>>) -> Response {
         Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
+    let device_id_cur = get_cfg(&conn, "device_id", "");
+    let therapist_name_cur = get_cfg(&conn, "therapist_name", "");
+    let boss_whatsapp = get_cfg(&conn, "boss_whatsapp", "");
+    let boss_wechat = get_cfg(&conn, "boss_wechat", "");
+    let preferred_notify_channel = get_cfg(&conn, "preferred_notify_channel", "WHATSAPP");
+
     let records: Vec<Value> = conn
-        .prepare("SELECT record_id, seq_no, prev_hash, record_hash, catalog_version, record_type, reversal_target_id, service_id, service_name, duration_minutes, custom_price_cents, estimated_commission_cents, note, client_timestamp, customer_confirmed_at, is_relayed, relay_id, relay_status, relay_received_at, relay_receipt_sig FROM local_records ORDER BY seq_no DESC")
+        .prepare("SELECT record_id, seq_no, prev_hash, record_hash, catalog_version, record_type, reversal_target_id, service_id, service_name, duration_minutes, custom_price_cents, estimated_commission_cents, COALESCE(payment_method, 'CASH'), note, client_timestamp, customer_confirmed_at, is_relayed, relay_id, relay_status, relay_received_at, relay_receipt_sig, COALESCE(receipt_sent_channel, ''), receipt_sent_at FROM local_records ORDER BY seq_no DESC")
         .ok()
         .and_then(|mut s| {
             s.query_map([], |r| {
+                let rec_id: String = r.get(0)?;
+                let seq_no: i64 = r.get(1)?;
+                let rec_hash: String = r.get(3)?;
+                let rec_type: String = r.get(5)?;
+                let svc_name: String = r.get(8)?;
+                let price_cents: i64 = r.get(10)?;
+                let pm: String = r.get(12)?;
+                let note: String = r.get::<_, Option<String>>(13)?.unwrap_or_default();
+                let client_ts: String = r.get(14)?;
+                let (vcode, rmsg, wa_url) = build_dual_receipt(
+                    &rec_id,
+                    seq_no,
+                    &rec_hash,
+                    &rec_type,
+                    &svc_name,
+                    price_cents,
+                    &pm,
+                    &note,
+                    &client_ts,
+                    &therapist_name_cur,
+                    &device_id_cur,
+                    &boss_whatsapp,
+                );
                 Ok(json!({
-                    "record_id": r.get::<_, String>(0)?,
-                    "seq_no": r.get::<_, i64>(1)?,
+                    "record_id": rec_id,
+                    "seq_no": seq_no,
                     "prev_hash": r.get::<_, String>(2)?,
-                    "record_hash": r.get::<_, String>(3)?,
+                    "record_hash": rec_hash,
+                    "verify_code": vcode,
                     "catalog_version": r.get::<_, i64>(4)?,
-                    "record_type": r.get::<_, String>(5)?,
+                    "record_type": rec_type,
                     "reversal_target_id": r.get::<_, Option<String>>(6)?,
                     "service_id": r.get::<_, Option<String>>(7)?,
-                    "service_name": r.get::<_, String>(8)?,
+                    "service_name": svc_name,
                     "duration_minutes": r.get::<_, i64>(9)?,
-                    "custom_price_cents": r.get::<_, i64>(10)?,
+                    "custom_price_cents": price_cents,
                     "estimated_commission_cents": r.get::<_, i64>(11)?,
-                    "note": r.get::<_, Option<String>>(12)?.unwrap_or_default(),
-                    "client_timestamp": r.get::<_, String>(13)?,
-                    "customer_confirmed_at": r.get::<_, Option<String>>(14)?,
-                    "is_relayed": r.get::<_, i64>(15)? != 0,
-                    "relay_id": r.get::<_, Option<i64>>(16)?,
-                    "relay_status": r.get::<_, String>(17)?,
-                    "relay_received_at": r.get::<_, Option<String>>(18)?,
-                    "relay_receipt_sig": r.get::<_, Option<String>>(19)?,
+                    "payment_method": pm,
+                    "note": note,
+                    "client_timestamp": client_ts,
+                    "customer_confirmed_at": r.get::<_, Option<String>>(15)?,
+                    "is_relayed": r.get::<_, i64>(16)? != 0,
+                    "relay_id": r.get::<_, Option<i64>>(17)?,
+                    "relay_status": r.get::<_, String>(18)?,
+                    "relay_received_at": r.get::<_, Option<String>>(19)?,
+                    "relay_receipt_sig": r.get::<_, Option<String>>(20)?,
+                    "receipt_sent_channel": r.get::<_, String>(21)?,
+                    "receipt_sent_at": r.get::<_, Option<String>>(22)?,
+                    "receipt_message": rmsg,
+                    "whatsapp_url": wa_url,
                 }))
             })
             .ok()
@@ -505,6 +655,9 @@ async fn get_state(State(state): State<Arc<AppState>>) -> Response {
             "catalog_version": get_cfg(&conn, "catalog_version", "0").parse::<i64>().unwrap_or(0),
             "clock_offset": get_cfg(&conn, "clock_offset", "0").parse::<i64>().unwrap_or(0),
             "can_change_device_id": records.is_empty(),
+            "boss_whatsapp": boss_whatsapp,
+            "boss_wechat": boss_wechat,
+            "preferred_notify_channel": preferred_notify_channel,
             "engine": "rust-core-2.1"
         },
         "pairing": {
@@ -562,6 +715,18 @@ async fn update_profile(
     }
     if let Some(url) = req.relay_url {
         let _ = set_cfg(&conn, "relay_url", url.trim().trim_end_matches('/'));
+    }
+    if let Some(wa) = req.boss_whatsapp {
+        let _ = set_cfg(&conn, "boss_whatsapp", wa.trim());
+    }
+    if let Some(wc) = req.boss_wechat {
+        let _ = set_cfg(&conn, "boss_wechat", wc.trim());
+    }
+    if let Some(ch) = req.preferred_notify_channel {
+        let up = ch.trim().to_ascii_uppercase();
+        if matches!(up.as_str(), "WHATSAPP" | "WECHAT" | "BOTH") {
+            let _ = set_cfg(&conn, "preferred_notify_channel", &up);
+        }
     }
     Json(json!({ "status": "success" })).into_response()
 }
@@ -828,6 +993,10 @@ async fn create_record(
         None
     };
     let svc_id = req.service_id.unwrap_or_default();
+    let pm_clean = {
+        let s = req.payment_method.trim().to_ascii_uppercase();
+        if s.is_empty() { "CASH".to_string() } else { s.chars().take(24).collect() }
+    };
 
     let payload = json!({
         "record_id": record_id,
@@ -842,6 +1011,7 @@ async fn create_record(
         "duration_minutes": req.duration_minutes,
         "custom_price_cents": price_cents,
         "estimated_commission_cents": est_comm,
+        "payment_method": pm_clean,
         "note": req.note.trim(),
         "client_timestamp": now_iso,
         "customer_confirmed_at": confirmed_at,
@@ -860,9 +1030,9 @@ async fn create_record(
             record_id, seq_no, prev_hash, record_hash, catalog_version,
             record_type, reversal_target_id, service_id, service_name,
             duration_minutes, custom_price_cents, estimated_commission_cents,
-            note, client_timestamp, customer_confirmed_at,
+            payment_method, note, client_timestamp, customer_confirmed_at,
             canonical_bytes, encrypted_envelope, is_relayed, relay_status
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,0,'local')",
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,0,'local')",
         params![
             record_id,
             seq_no,
@@ -876,6 +1046,7 @@ async fn create_record(
             req.duration_minutes,
             price_cents,
             est_comm,
+            pm_clean,
             req.note.trim(),
             now_iso,
             confirmed_at,
@@ -888,12 +1059,68 @@ async fn create_record(
     }
     let _ = conn.execute_batch("COMMIT");
 
+    let boss_wa = get_cfg(&conn, "boss_whatsapp", "");
+    let boss_wc = get_cfg(&conn, "boss_wechat", "");
+    let t_name = get_cfg(&conn, "therapist_name", &device_id);
+    let (vcode, rmsg, wa_url) = build_dual_receipt(
+        &record_id,
+        seq_no,
+        &sealed.payload_hash_hex,
+        &rec_type,
+        req.service_name.trim(),
+        price_cents,
+        &pm_clean,
+        req.note.trim(),
+        &now_iso,
+        &t_name,
+        &device_id,
+        &boss_wa,
+    );
+
     Json(json!({
         "status": "success",
         "record_id": record_id,
         "seq_no": seq_no,
         "record_hash": sealed.payload_hash_hex,
-        "estimated_commission_cents": est_comm
+        "verify_code": vcode,
+        "payment_method": pm_clean,
+        "estimated_commission_cents": est_comm,
+        "receipt_message": rmsg,
+        "whatsapp_url": wa_url,
+        "boss_whatsapp": boss_wa,
+        "boss_wechat": boss_wc,
+    }))
+    .into_response()
+}
+
+async fn mark_notify_sent(
+    State(state): State<Arc<AppState>>,
+    AxumPath(record_id): AxumPath<String>,
+    Json(req): Json<MarkNotifySentReq>,
+) -> Response {
+    let ch = req.channel.trim().to_ascii_uppercase();
+    if !matches!(ch.as_str(), "WHATSAPP" | "WECHAT" | "SHARE") {
+        return json_err(StatusCode::BAD_REQUEST, "channel must be WHATSAPP, WECHAT, or SHARE");
+    }
+    let now_iso = Utc::now().to_rfc3339();
+    let conn = match open_conn(&state.settings.db_path) {
+        Ok(c) => c,
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let updated = conn
+        .execute(
+            "UPDATE local_records SET receipt_sent_channel = ?1, receipt_sent_at = ?2 WHERE record_id = ?3",
+            params![ch, now_iso, record_id],
+        )
+        .unwrap_or(0);
+    if updated == 0 {
+        return json_err(StatusCode::NOT_FOUND, "Record not found");
+    }
+    Json(json!({
+        "status": "success",
+        "record_id": record_id,
+        "channel": ch,
+        "sent_at": now_iso,
     }))
     .into_response()
 }
@@ -1128,6 +1355,12 @@ async fn sync_with_relay(State(state): State<Arc<AppState>>) -> Response {
                             }
                         }
                         let _ = set_cfg(&conn, "catalog_version", &new_ver.to_string());
+                        if let Some(wa) = cat_obj["boss_whatsapp"].as_str().filter(|s| !s.trim().is_empty()) {
+                            let _ = set_cfg(&conn, "boss_whatsapp", wa.trim());
+                        }
+                        if let Some(wc) = cat_obj["boss_wechat"].as_str().filter(|s| !s.trim().is_empty()) {
+                            let _ = set_cfg(&conn, "boss_wechat", wc.trim());
+                        }
                         catalog_updated = true;
                         cur_cat_ver = new_ver;
                     }
@@ -1231,6 +1464,7 @@ pub fn create_router(settings: NodeASettings) -> Router {
         .route("/api/node-a/pairing/import-boss", post(import_boss_pairing))
         .route("/api/node-a/pairing/claim-relay", post(claim_relay_pairing))
         .route("/api/node-a/records", post(create_record))
+        .route("/api/node-a/records/:record_id/notify-sent", post(mark_notify_sent))
         .route("/api/node-a/health-relay", get(probe_relay))
         .route("/api/node-a/sync", post(sync_with_relay))
         .with_state(state)

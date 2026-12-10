@@ -92,6 +92,8 @@
           <div class="card-header">
             <h2 data-i18n="ledgerTitle">全店權威總帳 (Master Ledger)</h2>
             <div class="filter-bar">
+              <span id="dualReconcileStats" class="badge badge-teal">💬 雙重對帳：0 已核對 / 0 待核對</span>
+              <button type="button" id="openSmsReconcileBtn" class="btn btn-primary btn-sm" style="background:#16a34a;">💬 貼上 WhatsApp/WeChat 批次核對</button>
               <select id="filterTherapist" class="select-sm"></select>
               <label class="inline-check">
                 <input type="checkbox" id="filterFlaggedOnly" />
@@ -110,6 +112,7 @@
                   <th data-i18n="colCommission">應收回佣</th>
                   <th data-i18n="colTime">時間</th>
                   <th data-i18n="colAudit">稽核狀態</th>
+                  <th>💬 雙重對帳</th>
                 </tr>
               </thead>
               <tbody id="ledgerBody"></tbody>
@@ -230,6 +233,15 @@
               <label class="field">
                 <span data-i18n="labelRelayUrl">Node R 位址</span>
                 <input id="cfgRelayUrl" type="url" required />
+              </label>
+              <label class="field">
+                <span>老闆 WhatsApp 收款對帳電話（含國碼，如 85291234567）</span>
+                <input id="cfgBossWhatsapp" type="tel" placeholder="85291234567" />
+              </label>
+              <label class="field">
+                <span>老闆 WeChat ID（可選）</span>
+                <input id="cfgBossWechat" type="text" placeholder="boss_wechat_id" />
+                <small class="hint-text">儲存後至「服務目錄 → 簽章並發佈至 Node R」，全店技師手機會自動帶入此號碼！</small>
               </label>
               <button type="submit" class="btn btn-secondary btn-sm" data-i18n="btnSaveConfig">儲存設定</button>
             </form>
@@ -395,6 +407,30 @@
         <input id="pinLoginInput" type="password" required placeholder="PIN" style="width:100%;padding:12px;border-radius:10px;border:1px solid #cbd5e1;font-size:1.1rem;text-align:center;letter-spacing:0.2em;margin-bottom:12px;" autocomplete="current-password" />
         <button type="submit" class="btn btn-primary" style="width:100%;" data-i18n="btnUnlock">解鎖進入總控台</button>
       </form>
+    </div>
+  </div>
+
+  <!-- WhatsApp / WeChat Dual-Reconciliation Modal -->
+  <div id="smsReconcileModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card" style="max-width:640px;">
+      <h2>💬 WhatsApp / WeChat 收款短訊雙重對帳</h2>
+      <p class="hint-text">直接從 WhatsApp 或 WeChat 複製一筆或多筆技師傳來的「收款雙重對帳通知」貼在下方，系統會自動逐筆核對單號、金額與防偽對帳碼（CHK-XXXXXXXX），立刻抓出漏單或金額不符！</p>
+      <label class="field">
+        <span>短訊來源管道</span>
+        <select id="smsReconcileChannel">
+          <option value="WHATSAPP">WhatsApp</option>
+          <option value="WECHAT">WeChat 微信</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>貼上 WhatsApp / WeChat 短訊內容（可一次貼上多筆聊天紀錄）</span>
+        <textarea id="smsReconcileInput" rows="7" class="mono-textarea" placeholder="貼上技師發來的收款短訊（需包含 單號：REC-... 與 對帳碼：CHK-...）"></textarea>
+      </label>
+      <div class="btn-row" style="margin-top:8px;">
+        <button type="button" id="closeSmsReconcileBtn" class="btn btn-ghost">關閉</button>
+        <button type="button" id="runSmsReconcileBtn" class="btn btn-primary" style="background:#16a34a;">🔍 立即雙重比對並核銷</button>
+      </div>
+      <div id="smsReconcileResult" class="hidden" style="margin-top:14px;font-size:0.86rem;"></div>
     </div>
   </div>
 

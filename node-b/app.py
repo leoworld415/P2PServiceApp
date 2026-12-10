@@ -251,6 +251,16 @@ def init_db(settings: NodeBSettings) -> None:
             """
         )
 
+        ml_cols = {row["name"] for row in conn.execute("PRAGMA table_info(master_ledger)").fetchall()}
+        if "payment_method" not in ml_cols:
+            conn.execute("ALTER TABLE master_ledger ADD COLUMN payment_method TEXT DEFAULT 'CASH'")
+        if "dual_reconciled_at" not in ml_cols:
+            conn.execute("ALTER TABLE master_ledger ADD COLUMN dual_reconciled_at TEXT")
+        if "dual_reconciled_channel" not in ml_cols:
+            conn.execute("ALTER TABLE master_ledger ADD COLUMN dual_reconciled_channel TEXT DEFAULT ''")
+        if "dual_reconcile_note" not in ml_cols:
+            conn.execute("ALTER TABLE master_ledger ADD COLUMN dual_reconcile_note TEXT DEFAULT ''")
+
         if not _get_cfg(conn, "mnemonic"):
             mnemonic_phrase = generate_boss_mnemonic()
             _apply_boss_keys(conn, mnemonic_phrase)
@@ -486,6 +496,59 @@ class BossConfigUpdate(BaseModel):
     shop_name: str | None = None
     relay_url: str | None = None
     boss_device_id: str | None = None
+    boss_whatsapp: str | None = None
+    boss_wechat: str | None = None
+
+
+class MarkReconcileRequest(BaseModel):
+    record_id: str = Field(..., min_length=1, max_length=128)
+    channel: str = Field(default="WHATSAPP", max_length=24)
+    reconciled: bool = True
+    note: str = Field(default="", max_length=200)
+
+
+class SmsReconcileRequest(BaseModel):
+    text: str = Field(..., min_length=4, max_length=100000)
+    channel: str = Field(default="WHATSAPP", max_length=24)
+
+
+_REC_ID_RE = re.compile(r"(REC-[A-Za-z0-9._-]{3,80})")
+_CHK_RE = re.compile(r"\bCHK-([0-9A-Fa-f]{6,16})\b")
+_AMT_RE = re.compile(r"(?:實收|Amount|金額)?[：:\s]*\$?\s*(-?\d+(?:\.\d{1,2})?)")
+
+
+def _parse_sms_receipts(raw_text: str) -> list[dict[str, Any]]:
+    """Parse one or multiple WhatsApp/WeChat payment receipt messages."""
+    matches = list(_REC_ID_RE.finditer(raw_text))
+    if not matches:
+        return []
+    items: list[dict[str, Any]] = []
+    for idx, m in enumerate(matches):
+        rec_id = m.group(1).strip()
+        # Capture surrounding context window around this record_id
+        start = max(0, m.start() - 260) if idx == 0 else max(matches[idx - 1].end(), m.start() - 260)
+        end = min(len(raw_text), m.end() + 220) if idx + 1 == len(matches) else min(matches[idx + 1].start(), m.end() + 220)
+        chunk = raw_text[start:end]
+        chk_m = _CHK_RE.search(chunk)
+        verify_code = f"CHK-{chk_m.group(1).upper()}" if chk_m else ""
+        # Prefer explicit "實收：$120.00" or "$120.00"
+        amt_m = re.search(r"(?:實收[：:\s]*|Amount[：:\s]*)\$?\s*(-?\d+(?:\.\d{1,2})?)", chunk)
+        if not amt_m:
+            amt_m = re.search(r"\$\s*(-?\d+(?:\.\d{1,2})?)", chunk)
+        sms_cents = None
+        if amt_m:
+            try:
+                sms_cents = int(round(float(amt_m.group(1)) * 100))
+            except ValueError:
+                sms_cents = None
+        items.append(
+            {
+                "record_id": rec_id,
+                "verify_code": verify_code,
+                "sms_amount_cents": sms_cents,
+            }
+        )
+    return items
 
 
 class RegisterTherapistRequest(BaseModel):
@@ -686,6 +749,8 @@ def create_app(settings: NodeBSettings | None = None) -> FastAPI:
             for r in ledger_rows:
                 item = dict(r)
                 item["audit_flags"] = json.loads(item["audit_flags"] or "[]")
+                item["verify_code"] = f"CHK-{str(item.get('record_hash', ''))[:8].upper()}"
+                item["payment_method"] = item.get("payment_method") or "CASH"
                 ledger.append(item)
 
             # Full-table SQL aggregation (never truncated by UI LIMIT 500 / LIMIT 200)
@@ -694,7 +759,9 @@ def create_app(settings: NodeBSettings | None = None) -> FastAPI:
                 SELECT COUNT(*) AS total_records,
                        COALESCE(SUM(CASE WHEN record_type = 'SERVICE' THEN 1 ELSE 0 END), 0) AS total_orders,
                        COALESCE(SUM(custom_price_cents), 0) AS total_rev,
-                       COALESCE(SUM(commission_due_cents), 0) AS total_comm
+                       COALESCE(SUM(commission_due_cents), 0) AS total_comm,
+                       COALESCE(SUM(CASE WHEN dual_reconciled_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS reconciled_cnt,
+                       COALESCE(SUM(CASE WHEN record_type = 'SERVICE' AND dual_reconciled_at IS NULL THEN 1 ELSE 0 END), 0) AS unreconciled_svc
                 FROM master_ledger
                 """
             ).fetchone()
@@ -702,6 +769,8 @@ def create_app(settings: NodeBSettings | None = None) -> FastAPI:
             total_orders = int(agg_ledger["total_orders"])
             total_rev = int(agg_ledger["total_rev"])
             total_comm = int(agg_ledger["total_comm"])
+            reconciled_cnt = int(agg_ledger["reconciled_cnt"])
+            unreconciled_svc = int(agg_ledger["unreconciled_svc"])
 
             audit_counts: dict[str, int] = defaultdict(int)
             for fl_row in conn.execute(
@@ -755,6 +824,8 @@ def create_app(settings: NodeBSettings | None = None) -> FastAPI:
                     "clock_offset": int(_get_cfg(conn, "clock_offset", "0")),
                     "relay_clock_anomaly": _get_cfg(conn, "relay_clock_anomaly", "0") == "1",
                     "pin_enabled": bool(_get_cfg(conn, "boss_pin_hash", "")),
+                    "boss_whatsapp": _get_cfg(conn, "boss_whatsapp", ""),
+                    "boss_wechat": _get_cfg(conn, "boss_wechat", ""),
                     "bootstrap_cli": bootstrap_cmd,
                 },
                 "pairing": {
@@ -772,6 +843,8 @@ def create_app(settings: NodeBSettings | None = None) -> FastAPI:
                     "active_therapists": sum(1 for t in therapists if t["status"] == "ACTIVE"),
                     "audit_counts": dict(audit_counts),
                     "total_alerts": sum(audit_counts.values()),
+                    "dual_reconciled_count": reconciled_cnt,
+                    "unreconciled_service_count": unreconciled_svc,
                 },
                 "therapists": therapists,
                 "ledger": ledger,
@@ -789,7 +862,133 @@ def create_app(settings: NodeBSettings | None = None) -> FastAPI:
                 _set_cfg(conn, "relay_url", req.relay_url.strip().rstrip("/"))
             if req.boss_device_id is not None:
                 _set_cfg(conn, "boss_device_id", req.boss_device_id.strip())
+            if req.boss_whatsapp is not None:
+                _set_cfg(conn, "boss_whatsapp", req.boss_whatsapp.strip())
+            if req.boss_wechat is not None:
+                _set_cfg(conn, "boss_wechat", req.boss_wechat.strip())
         return {"status": "success"}
+
+    @app.post("/api/node-b/reconcile/mark")
+    def mark_dual_reconcile(req: MarkReconcileRequest, request: Request) -> dict[str, Any]:
+        """Mark or unmark a single ledger record as verified via WhatsApp/WeChat SMS."""
+        current: NodeBSettings = request.app.state.settings
+        ch = (req.channel or "WHATSAPP").strip().upper()
+        if ch not in {"WHATSAPP", "WECHAT", "MANUAL"}:
+            raise HTTPException(status_code=400, detail="channel must be WHATSAPP, WECHAT, or MANUAL")
+        now_iso = datetime.now(timezone.utc).isoformat() if req.reconciled else None
+        with connect(current.db_path) as conn:
+            cur = conn.execute(
+                """
+                UPDATE master_ledger
+                SET dual_reconciled_at = ?,
+                    dual_reconciled_channel = ?,
+                    dual_reconcile_note = ?
+                WHERE record_id = ?
+                """,
+                (now_iso, ch if req.reconciled else "", req.note.strip(), req.record_id.strip()),
+            )
+            if cur.rowcount == 0:
+                raise HTTPException(status_code=404, detail="Record not found in master_ledger")
+        return {
+            "status": "success",
+            "record_id": req.record_id.strip(),
+            "reconciled": req.reconciled,
+            "channel": ch if req.reconciled else "",
+        }
+
+    @app.post("/api/node-b/reconcile/sms")
+    def reconcile_sms_batch(req: SmsReconcileRequest, request: Request) -> dict[str, Any]:
+        """Cross-check pasted WhatsApp/WeChat payment SMS receipts against master_ledger."""
+        current: NodeBSettings = request.app.state.settings
+        ch = (req.channel or "WHATSAPP").strip().upper()
+        if ch not in {"WHATSAPP", "WECHAT"}:
+            ch = "WHATSAPP"
+        parsed = _parse_sms_receipts(req.text)
+        if not parsed:
+            raise HTTPException(
+                status_code=400,
+                detail="No receipt records (REC-...) found in pasted WhatsApp/WeChat message",
+            )
+        now_iso = datetime.now(timezone.utc).isoformat()
+        matched: list[dict[str, Any]] = []
+        mismatched: list[dict[str, Any]] = []
+        missing_in_ledger: list[dict[str, Any]] = []
+
+        with connect(current.db_path) as conn:
+            for entry in parsed:
+                rec_id = entry["record_id"]
+                row = conn.execute(
+                    """
+                    SELECT record_id, device_id, therapist_name, seq_no, record_hash,
+                           service_name, custom_price_cents, payment_method
+                    FROM master_ledger WHERE record_id = ?
+                    """,
+                    (rec_id,),
+                ).fetchone()
+                if row is None:
+                    missing_in_ledger.append(
+                        {
+                            "record_id": rec_id,
+                            "verify_code": entry["verify_code"],
+                            "sms_amount_cents": entry["sms_amount_cents"],
+                            "reason": "NOT_SYNCED_OR_MISSING",
+                        }
+                    )
+                    continue
+
+                expected_code = f"CHK-{str(row['record_hash'])[:8].upper()}"
+                expected_cents = int(row["custom_price_cents"])
+                reasons: list[str] = []
+                if entry["verify_code"] and entry["verify_code"] != expected_code:
+                    reasons.append(f"verify_code mismatch (SMS={entry['verify_code']} vs Ledger={expected_code})")
+                if entry["sms_amount_cents"] is not None and entry["sms_amount_cents"] != expected_cents:
+                    reasons.append(
+                        f"amount mismatch (SMS=${entry['sms_amount_cents']/100:.2f} vs Ledger=${expected_cents/100:.2f})"
+                    )
+                if reasons:
+                    mismatched.append(
+                        {
+                            "record_id": rec_id,
+                            "therapist_name": row["therapist_name"],
+                            "seq_no": row["seq_no"],
+                            "expected_code": expected_code,
+                            "sms_code": entry["verify_code"],
+                            "expected_amount_cents": expected_cents,
+                            "sms_amount_cents": entry["sms_amount_cents"],
+                            "reasons": reasons,
+                        }
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE master_ledger
+                        SET dual_reconciled_at = ?,
+                            dual_reconciled_channel = ?,
+                            dual_reconcile_note = ?
+                        WHERE record_id = ?
+                        """,
+                        (now_iso, ch, f"Verified via {ch} ({expected_code})", rec_id),
+                    )
+                    matched.append(
+                        {
+                            "record_id": rec_id,
+                            "therapist_name": row["therapist_name"],
+                            "seq_no": row["seq_no"],
+                            "verify_code": expected_code,
+                            "amount_cents": expected_cents,
+                        }
+                    )
+
+        return {
+            "status": "success",
+            "parsed_count": len(parsed),
+            "matched_count": len(matched),
+            "mismatched_count": len(mismatched),
+            "missing_count": len(missing_in_ledger),
+            "matched": matched,
+            "mismatched": mismatched,
+            "missing_in_ledger": missing_in_ledger,
+        }
 
     @app.post("/api/node-b/pairing/claim-relay")
     def boss_claim_relay_pairing(req: ClaimRelayPairingRequest, request: Request) -> dict[str, Any]:
@@ -1174,11 +1373,11 @@ def create_app(settings: NodeBSettings | None = None) -> FastAPI:
                             record_id, device_id, therapist_name, seq_no, prev_hash, record_hash,
                             catalog_version, record_type, reversal_target_id, service_id,
                             service_name, duration_minutes, custom_price_cents,
-                            applied_commission_bps, commission_due_cents, note,
+                            applied_commission_bps, commission_due_cents, payment_method, note,
                             client_timestamp, customer_confirmed_at,
                             relay_id, relay_received_at, relay_sig, audit_flags
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]')
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]')
                         """,
                         (
                             payload["record_id"],
@@ -1196,6 +1395,7 @@ def create_app(settings: NodeBSettings | None = None) -> FastAPI:
                             price_cents,
                             applied_bps,
                             comm_due,
+                            str(payload.get("payment_method") or "CASH").upper()[:24],
                             str(payload.get("note", "")),
                             str(payload["client_timestamp"]),
                             payload.get("customer_confirmed_at"),
@@ -1308,6 +1508,8 @@ def create_app(settings: NodeBSettings | None = None) -> FastAPI:
             payload_obj = {
                 "version": new_ver,
                 "published_at": datetime.now(timezone.utc).isoformat(),
+                "boss_whatsapp": _get_cfg(conn, "boss_whatsapp", ""),
+                "boss_wechat": _get_cfg(conn, "boss_wechat", ""),
                 "services": services,
             }
             canonical_bytes = jcs_canonicalize(payload_obj)

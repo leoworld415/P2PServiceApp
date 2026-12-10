@@ -95,6 +95,18 @@
               <span data-i18n="labelEstComm">預估回佣（HALF_UP 整數分）</span>
               <input id="estCommDisplay" type="text" readonly class="readonly-input" value="$0.00" />
             </label>
+            <label class="field">
+              <span>收款方式 / Payment Method</span>
+              <select id="paymentMethodInput">
+                <option value="CASH">現金 CASH</option>
+                <option value="FPS">轉數快 FPS</option>
+                <option value="PAYME">PayMe</option>
+                <option value="WECHAT_PAY">微信支付 WeChat Pay</option>
+                <option value="ALIPAY">支付寶 Alipay</option>
+                <option value="CARD">刷卡 Card</option>
+                <option value="OTHER">其他 Other</option>
+              </select>
+            </label>
           </div>
 
           <label class="field">
@@ -105,6 +117,10 @@
           <label class="checkbox-row">
             <input id="autoSyncCheck" type="checkbox" checked />
             <span data-i18n="autoSyncAfterSave">建檔加密後自動嘗試同步至中繼站 (Node R)</span>
+          </label>
+          <label class="checkbox-row">
+            <input id="autoSmsNotifyCheck" type="checkbox" checked />
+            <span>💬 收款建檔後立即彈出 WhatsApp / WeChat 短訊給老闆（雙重對帳）</span>
           </label>
 
           <div class="btn-row">
@@ -169,6 +185,14 @@
               <label class="field">
                 <span data-i18n="labelRelayUrl">Node R 中繼位址</span>
                 <input id="cfgRelayUrl" type="url" required />
+              </label>
+              <label class="field">
+                <span>老闆 WhatsApp 電話（含國碼，例如 85291234567，同步目錄會自動帶入）</span>
+                <input id="cfgBossWhatsapp" type="tel" placeholder="85291234567" />
+              </label>
+              <label class="field">
+                <span>老闆 WeChat ID（可選）</span>
+                <input id="cfgBossWechat" type="text" placeholder="boss_wechat_id" />
               </label>
               <div class="btn-row">
                 <button type="submit" class="btn btn-primary btn-sm" data-i18n="btnSaveProfile">儲存設定</button>
@@ -256,6 +280,22 @@
       <div class="btn-row">
         <button type="button" class="btn btn-ghost" onclick="closeReversalModal()" data-i18n="btnCancel">取消</button>
         <button type="button" id="revSubmitBtn" class="btn btn-danger" data-i18n="btnSubmitReversal">確認簽發沖銷單</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- WhatsApp / WeChat Dual-Reconciliation Notify Modal -->
+  <div id="smsNotifyModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="confirm-badge" style="background:#dcfce7;color:#166534;">💬 雙重對帳 · 收款短訊通知老闆</div>
+      <h2 style="margin:6px 0 4px;">請將收款對帳單傳給老闆</h2>
+      <p id="smsBossTargetHint" class="hint-text"></p>
+      <textarea id="smsReceiptPreview" rows="9" readonly class="mono-textarea" style="margin:8px 0 12px;"></textarea>
+      <div class="btn-row" style="flex-wrap:wrap;gap:8px;">
+        <button type="button" id="smsSendWaBtn" class="btn btn-primary" style="background:#16a34a;">💬 一鍵發送 WhatsApp</button>
+        <button type="button" id="smsSendWcBtn" class="btn btn-primary" style="background:#07c160;">💚 複製並開 WeChat 微信</button>
+        <button type="button" id="smsShareBtn" class="btn btn-secondary">📤 系統分享 / 複製</button>
+        <button type="button" id="smsCloseBtn" class="btn btn-ghost">稍後再發</button>
       </div>
     </div>
   </div>

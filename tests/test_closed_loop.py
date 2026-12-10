@@ -678,3 +678,87 @@ def test_android_node_r_one_scan_qr_pairing_closed_loop(tmp_path):
             b_state = b_client.get("/api/node-b/state").json()
             assert b_state["summary"]["total_revenue_cents"] == 12000
             assert any(t["device_id"] == "T2001" for t in b_state["therapists"])
+
+
+def test_whatsapp_wechat_dual_channel_reconciliation(network):
+    """Therapist collects payment -> WhatsApp/WeChat receipt -> Boss dual-reconcile catches MATCH, MISMATCH & MISSING."""
+    a1, b = network["a1"], network["b"]
+
+    # 1. Boss configures WhatsApp + WeChat and publishes signed catalog -> auto-propagates to Therapist!
+    assert (
+        b.post(
+            "/api/node-b/config",
+            json={"boss_whatsapp": "+852 9123-4567", "boss_wechat": "boss_wx_888"},
+        ).status_code
+        == 200
+    )
+    assert b.post("/api/node-b/catalog/publish").status_code == 200
+    assert a1.post("/api/node-a/sync").json()["catalog_updated"] is True
+
+    a_prof = a1.get("/api/node-a/state").json()["profile"]
+    assert a_prof["boss_whatsapp"] == "+852 9123-4567"
+    assert a_prof["boss_wechat"] == "boss_wx_888"
+
+    # 2. Therapist collects FPS payment $120.00 -> gets WhatsApp deep link + CHK code
+    r1 = a1.post(
+        "/api/node-a/records",
+        json={
+            "service_id": "SVC-BODY-60",
+            "service_name": "全身指壓按摩 (60m)",
+            "duration_minutes": 60,
+            "custom_price_cents": 12000,
+            "payment_method": "FPS",
+            "customer_confirmed": True,
+        },
+    ).json()
+    assert r1["verify_code"].startswith("CHK-")
+    assert r1["whatsapp_url"].startswith("https://wa.me/85291234567?text=")
+    assert r1["record_id"] in r1["receipt_message"]
+    assert r1["verify_code"] in r1["receipt_message"]
+
+    # Therapist marks WhatsApp sent
+    sent = a1.post(f"/api/node-a/records/{r1['record_id']}/notify-sent", json={"channel": "WHATSAPP"})
+    assert sent.status_code == 200
+
+    # Sync only r1 to Boss
+    assert a1.post("/api/node-a/sync").json()["uploaded"] == 1
+    assert b.post("/api/node-b/sync").json()["ingested"] == 1
+
+    # 3. Therapist creates a 2nd service ($180.00) and sends SMS, but does NOT sync it yet!
+    r2 = a1.post(
+        "/api/node-a/records",
+        json={
+            "service_id": "SVC-OIL-90",
+            "service_name": "精油舒壓 (90m)",
+            "duration_minutes": 90,
+            "custom_price_cents": 18000,
+            "payment_method": "CASH",
+        },
+    ).json()
+
+    # 4. Boss pastes combined WhatsApp chat:
+    #    (a) Genuine r1 receipt -> MATCHED
+    #    (b) Tampered r1 receipt ($90.00 instead of $120.00) -> MISMATCHED
+    #    (c) Unsynced r2 receipt -> MISSING_IN_LEDGER
+    tampered_r1 = r1["receipt_message"].replace("$120.00", "$90.00")
+    chat_dump = "\n\n".join([r1["receipt_message"], tampered_r1, r2["receipt_message"]])
+    rec_res = b.post(
+        "/api/node-b/reconcile/sms",
+        json={"text": chat_dump, "channel": "WHATSAPP"},
+    )
+    assert rec_res.status_code == 200
+    d = rec_res.json()
+    assert d["parsed_count"] == 3
+    assert d["matched_count"] == 1
+    assert d["mismatched_count"] == 1
+    assert d["missing_count"] == 1
+    assert d["matched"][0]["record_id"] == r1["record_id"]
+    assert d["missing_in_ledger"][0]["record_id"] == r2["record_id"]
+
+    # Verify r1 is marked dual_reconciled in Node B state
+    b_state = b.get("/api/node-b/state").json()
+    assert b_state["summary"]["dual_reconciled_count"] == 1
+    assert b_state["summary"]["unreconciled_service_count"] == 0
+    row1 = next(x for x in b_state["ledger"] if x["record_id"] == r1["record_id"])
+    assert row1["dual_reconciled_channel"] == "WHATSAPP"
+    assert row1["payment_method"] == "FPS"

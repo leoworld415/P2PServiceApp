@@ -276,7 +276,7 @@ function renderLedger() {
   });
   const tbody = document.getElementById("ledgerBody");
   if (!rows.length) {
-    tbody.innerHTML = `<tr><td colspan="7" class="empty-state">${t("noData")}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-state">${t("noData")}</td></tr>`;
     return;
   }
   tbody.innerHTML = rows.map((r) => {
@@ -284,6 +284,10 @@ function renderLedger() {
     const badges = flagged
       ? r.audit_flags.map((f) => `<span class="badge ${f === "PENDING_GAP" || f === "CLOCK_SKEW" ? "badge-amber" : "badge-red"}">${f}</span>`).join(" ")
       : `<span class="badge badge-green">OK</span>`;
+    const vcode = escapeHtml(r.verify_code || `CHK-${String(r.record_hash || "").slice(0, 8).toUpperCase()}`);
+    const dualCell = r.dual_reconciled_at
+      ? `<span class="badge badge-green">✅ ${escapeHtml(r.dual_reconciled_channel || "SMS")}</span><br><small style="font-family:monospace;color:#64748b">${vcode}</small>`
+      : `<code style="font-size:0.75rem;color:#0f766e;">${vcode}</code><br><button type="button" class="btn btn-secondary btn-sm" style="padding:3px 8px;font-size:0.74rem;margin-top:3px;" data-action="mark-reconcile" data-id="${escapeHtml(r.record_id)}">✅ 核對短訊</button>`;
     return `
       <tr class="${flagged ? "flagged-row" : ""}">
         <td><strong>#${r.seq_no}</strong></td>
@@ -291,12 +295,14 @@ function renderLedger() {
         <td>
           ${escapeHtml(r.service_name)}
           <span class="badge ${r.record_type === "REVERSAL" ? "badge-red" : "badge-slate"}">${r.record_type}</span>
+          <span class="badge badge-slate">${escapeHtml(r.payment_method || "CASH")}</span>
           ${r.note ? `<br><small style="color:#64748b">${escapeHtml(r.note)}</small>` : ""}
         </td>
         <td class="${r.custom_price_cents < 0 ? "neg" : ""}">${fmtMoney(r.custom_price_cents)}</td>
         <td class="${r.commission_due_cents < 0 ? "neg" : ""}">${fmtMoney(r.commission_due_cents)}</td>
         <td><small>${new Date(r.client_timestamp).toLocaleString()}</small></td>
         <td>${badges}</td>
+        <td>${dualCell}</td>
       </tr>
     `;
   }).join("");
@@ -421,6 +427,14 @@ function renderState() {
   document.getElementById("kpiClockOffset").textContent = `Node R offset: ${p.clock_offset}s`;
   document.getElementById("kpiAlertCard").classList.toggle("has-alerts", s.total_alerts > 0);
 
+  const dualEl = document.getElementById("dualReconcileStats");
+  if (dualEl) {
+    const recN = s.dual_reconciled_count || 0;
+    const unrecN = s.unreconciled_service_count || 0;
+    dualEl.textContent = `💬 雙重對帳：${recN} 已核對 / ${unrecN} 待核對`;
+    dualEl.className = unrecN > 0 ? "badge badge-amber" : "badge badge-green";
+  }
+
   // Populate therapist filter dropdown while preserving selection
   const sel = document.getElementById("filterTherapist");
   const curVal = sel.value;
@@ -433,6 +447,12 @@ function renderState() {
   document.getElementById("bootstrapCliBox").value = p.bootstrap_cli;
   document.getElementById("cfgShopName").value = p.shop_name;
   document.getElementById("cfgRelayUrl").value = p.relay_url;
+  if (document.getElementById("cfgBossWhatsapp")) {
+    document.getElementById("cfgBossWhatsapp").value = p.boss_whatsapp || "";
+  }
+  if (document.getElementById("cfgBossWechat")) {
+    document.getElementById("cfgBossWechat").value = p.boss_wechat || "";
+  }
 
   applyI18n();
   renderAuditBoard();
@@ -597,6 +617,8 @@ document.getElementById("bossConfigForm").addEventListener("submit", async (e) =
       body: JSON.stringify({
         shop_name: document.getElementById("cfgShopName").value.trim(),
         relay_url: document.getElementById("cfgRelayUrl").value.trim(),
+        boss_whatsapp: document.getElementById("cfgBossWhatsapp")?.value.trim() || "",
+        boss_wechat: document.getElementById("cfgBossWechat")?.value.trim() || "",
       }),
     });
     await loadState();
@@ -720,6 +742,69 @@ document.addEventListener("click", (e) => {
   if (action === "open-settle") openSettleModal(id);
   else if (action === "toggle-device") toggleDeviceStatus(id, btn.dataset.status || "REVOKED");
   else if (action === "delete-catalog") deleteCatalogItem(id);
+  else if (action === "mark-reconcile") markSingleReconcile(id);
+});
+
+async function markSingleReconcile(recordId) {
+  try {
+    await api("/api/node-b/reconcile/mark", {
+      method: "POST",
+      body: JSON.stringify({ record_id: recordId, channel: "WHATSAPP", reconciled: true }),
+    });
+    showToast(`✅ 已標記 ${recordId} 完成短訊雙重對帳`);
+    await loadState();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+document.getElementById("openSmsReconcileBtn")?.addEventListener("click", () => {
+  document.getElementById("smsReconcileResult").classList.add("hidden");
+  document.getElementById("smsReconcileResult").innerHTML = "";
+  document.getElementById("smsReconcileModal").classList.remove("hidden");
+});
+document.getElementById("closeSmsReconcileBtn")?.addEventListener("click", () => {
+  document.getElementById("smsReconcileModal").classList.add("hidden");
+});
+document.getElementById("runSmsReconcileBtn")?.addEventListener("click", async () => {
+  const text = document.getElementById("smsReconcileInput").value.trim();
+  const channel = document.getElementById("smsReconcileChannel").value;
+  if (!text) return;
+  const resBox = document.getElementById("smsReconcileResult");
+  try {
+    const r = await api("/api/node-b/reconcile/sms", {
+      method: "POST",
+      body: JSON.stringify({ text, channel }),
+    });
+    const parts = [
+      `<div style="padding:10px;border-radius:10px;background:#f8fafc;border:1px solid #cbd5e1;">`,
+      `<strong>比對完成（共解析 ${r.parsed_count} 筆短訊）：</strong> `,
+      `<span class="badge badge-green">✅ 吻合 ${r.matched_count}</span> `,
+      `<span class="badge ${r.mismatched_count ? "badge-red" : "badge-slate"}">🚨 金額/對帳碼不符 ${r.mismatched_count}</span> `,
+      `<span class="badge ${r.missing_count ? "badge-amber" : "badge-slate"}">⚠️ 總帳漏單 ${r.missing_count}</span>`,
+    ];
+    if (r.mismatched && r.mismatched.length) {
+      parts.push(`<div style="margin-top:8px;color:#b91c1c;"><strong>🚨 異常警示（短訊與總帳不符）：</strong><ul>`);
+      r.mismatched.forEach((m) => {
+        parts.push(`<li><code>${escapeHtml(m.record_id)}</code> (${escapeHtml(m.therapist_name)}): ${escapeHtml((m.reasons || []).join("; "))}</li>`);
+      });
+      parts.push(`</ul></div>`);
+    }
+    if (r.missing_in_ledger && r.missing_in_ledger.length) {
+      parts.push(`<div style="margin-top:8px;color:#b45309;"><strong>⚠️ 總帳找不到（技師尚未同步或疑漏單）：</strong><ul>`);
+      r.missing_in_ledger.forEach((m) => {
+        parts.push(`<li><code>${escapeHtml(m.record_id)}</code> · 短訊對帳碼 ${escapeHtml(m.verify_code || "無")} · 短訊金額 ${m.sms_amount_cents != null ? fmtMoney(m.sms_amount_cents) : "未知"}</li>`);
+      });
+      parts.push(`</ul></div>`);
+    }
+    parts.push(`</div>`);
+    resBox.innerHTML = parts.join("");
+    resBox.classList.remove("hidden");
+    await loadState();
+    showToast(`雙重對帳完成：吻合 ${r.matched_count} 筆，異常 ${r.mismatched_count + r.missing_count} 筆`, (r.mismatched_count + r.missing_count) > 0);
+  } catch (err) {
+    showToast(err.message, true);
+  }
 });
 
 document.getElementById("pinLoginForm").addEventListener("submit", async (e) => {

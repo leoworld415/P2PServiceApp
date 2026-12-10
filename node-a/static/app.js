@@ -276,9 +276,13 @@ function renderRecords() {
     const custBadge = r.customer_confirmed_at
       ? `<span class="badge badge-teal">${t("customerConfirmed")}</span>`
       : "";
+    const smsBadge = r.receipt_sent_channel
+      ? `<span class="badge badge-green">💬 已發 ${escapeHtml(r.receipt_sent_channel)}</span>`
+      : `<span class="badge badge-amber">⚠️ 未發短訊</span>`;
     const revBtn = !isRev
       ? `<button type="button" class="btn btn-secondary btn-sm" data-action="open-reversal" data-id="${escapeHtml(r.record_id)}">${t("btnReverse")}</button>`
       : "";
+    const smsBtn = `<button type="button" class="btn btn-primary btn-sm" style="background:#16a34a;" data-action="open-sms-notify" data-id="${escapeHtml(r.record_id)}">💬 發短訊對帳</button>`;
     return `
       <div class="record-item ${isRev ? "reversal" : ""}">
         <div class="record-main">
@@ -287,6 +291,8 @@ function renderRecords() {
             <span>${escapeHtml(r.service_name)}</span>
             <span class="badge ${isRev ? "badge-red" : "badge-teal"}">${r.record_type}</span>
             <span class="badge ${stCls}">${stText}</span>
+            <span class="badge badge-blue">${escapeHtml(r.payment_method || "CASH")}</span>
+            ${smsBadge}
             ${custBadge}
           </div>
           <div class="record-sub">
@@ -294,12 +300,12 @@ function renderRecords() {
             ${r.note ? ` · ${escapeHtml(r.note)}` : ""}
             ${r.reversal_target_id ? ` · Target: ${escapeHtml(r.reversal_target_id)}` : ""}
           </div>
-          <div class="record-hash">ID: ${r.record_id} · Hash: ${r.record_hash.slice(0, 16)}… · Prev: ${r.prev_hash.slice(0, 12)}</div>
+          <div class="record-hash">對帳碼: <strong>${escapeHtml(r.verify_code || "")}</strong> · ID: ${r.record_id} · Hash: ${r.record_hash.slice(0, 12)}…</div>
         </div>
         <div class="record-right">
           <div class="record-price ${r.custom_price_cents < 0 ? "neg" : ""}">${fmtMoney(r.custom_price_cents)}</div>
           <div class="record-comm">${t("labelEstComm").split("（")[0]}: ${fmtMoney(r.estimated_commission_cents)}</div>
-          ${revBtn}
+          <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;margin-top:4px;">${smsBtn}${revBtn}</div>
         </div>
       </div>
     `;
@@ -362,6 +368,12 @@ function renderState() {
     : t("lockedDeviceId");
   document.getElementById("cfgTherapistName").value = p.therapist_name;
   document.getElementById("cfgRelayUrl").value = p.relay_url;
+  if (document.getElementById("cfgBossWhatsapp")) {
+    document.getElementById("cfgBossWhatsapp").value = p.boss_whatsapp || "";
+  }
+  if (document.getElementById("cfgBossWechat")) {
+    document.getElementById("cfgBossWechat").value = p.boss_wechat || "";
+  }
 
   document.getElementById("metaVerifyPub").textContent = p.verify_pub_key;
   document.getElementById("metaEncryptPub").textContent = p.encrypt_pub_key;
@@ -395,8 +407,10 @@ async function submitServiceRecord(customerConfirmed) {
   const cVal = parseInt(document.getElementById("commValInput").value || "3000", 10);
   const estComm = computeEstCommCents(priceCents, cType, cVal);
 
+  const paymentMethod = (document.getElementById("paymentMethodInput")?.value || "CASH");
+
   try {
-    await api("/api/node-a/records", {
+    const created = await api("/api/node-a/records", {
       method: "POST",
       body: JSON.stringify({
         record_type: "SERVICE",
@@ -405,17 +419,28 @@ async function submitServiceRecord(customerConfirmed) {
         duration_minutes: duration,
         custom_price_cents: priceCents,
         estimated_commission_cents: estComm,
+        payment_method: paymentMethod,
         note: document.getElementById("noteInput").value.trim(),
         customer_confirmed: customerConfirmed,
       }),
     });
     document.getElementById("noteInput").value = "";
     closeConfirmModal();
-    showToast(t("recordCreated"));
+    showToast(`${t("recordCreated")} (${created.verify_code})`);
     if (document.getElementById("autoSyncCheck").checked) {
       await runSync(true);
     } else {
       await loadState();
+    }
+    if (document.getElementById("autoSmsNotifyCheck")?.checked) {
+      openSmsNotifyModal({
+        record_id: created.record_id,
+        verify_code: created.verify_code,
+        receipt_message: created.receipt_message,
+        whatsapp_url: created.whatsapp_url,
+        boss_whatsapp: created.boss_whatsapp,
+        boss_wechat: created.boss_wechat,
+      });
     }
   } catch (err) {
     showToast(err.message, true);
@@ -538,6 +563,8 @@ document.getElementById("profileForm").addEventListener("submit", async (e) => {
         device_id: document.getElementById("cfgDeviceId").value.trim(),
         therapist_name: document.getElementById("cfgTherapistName").value.trim(),
         relay_url: document.getElementById("cfgRelayUrl").value.trim(),
+        boss_whatsapp: document.getElementById("cfgBossWhatsapp")?.value.trim() || "",
+        boss_wechat: document.getElementById("cfgBossWechat")?.value.trim() || "",
       }),
     });
     showToast(t("saved"));
@@ -660,6 +687,78 @@ document.getElementById("scanRelayQrBtn")?.addEventListener("click", async () =>
   }
 });
 
+// WhatsApp / WeChat Dual-Reconciliation Modal Helpers
+let activeSmsPayload = null;
+
+function openSmsNotifyModal(payload) {
+  activeSmsPayload = payload;
+  document.getElementById("smsReceiptPreview").value = payload.receipt_message || "";
+  const wa = payload.boss_whatsapp || (state?.profile?.boss_whatsapp) || "";
+  const wc = payload.boss_wechat || (state?.profile?.boss_wechat) || "";
+  const parts = [];
+  if (wa) parts.push(`老闆 WhatsApp：+${wa.replace(/\D/g, "")}`);
+  if (wc) parts.push(`老闆 WeChat：${wc}`);
+  document.getElementById("smsBossTargetHint").textContent = parts.length
+    ? `${parts.join(" · ")} · 對帳碼 ${payload.verify_code || ""}`
+    : `對帳碼 ${payload.verify_code || ""}（提示：在「設定與配對」填寫老闆 WhatsApp 電話可免選聯絡人直接送出）`;
+  document.getElementById("smsNotifyModal").classList.remove("hidden");
+}
+
+function closeSmsNotifyModal() {
+  document.getElementById("smsNotifyModal").classList.add("hidden");
+  activeSmsPayload = null;
+}
+
+async function recordSmsChannelSent(channel) {
+  if (!activeSmsPayload?.record_id) return;
+  try {
+    await api(`/api/node-a/records/${encodeURIComponent(activeSmsPayload.record_id)}/notify-sent`, {
+      method: "POST",
+      body: JSON.stringify({ channel }),
+    });
+    await loadState();
+  } catch (_) {}
+}
+
+document.getElementById("smsCloseBtn")?.addEventListener("click", closeSmsNotifyModal);
+document.getElementById("smsSendWaBtn")?.addEventListener("click", async () => {
+  if (!activeSmsPayload) return;
+  window.open(activeSmsPayload.whatsapp_url, "_blank", "noopener");
+  await recordSmsChannelSent("WHATSAPP");
+  showToast("已開啟 WhatsApp 傳送收款雙重對帳單！");
+  closeSmsNotifyModal();
+});
+document.getElementById("smsSendWcBtn")?.addEventListener("click", async () => {
+  if (!activeSmsPayload) return;
+  const txt = activeSmsPayload.receipt_message || "";
+  try {
+    if (navigator.clipboard) await navigator.clipboard.writeText(txt);
+  } catch (_) {}
+  await recordSmsChannelSent("WECHAT");
+  showToast("已複製雙重對帳單！正在開啟 WeChat（直接貼上發給老闆即可）");
+  // Trigger WeChat deep link on mobile; safe no-op on desktop
+  try { window.location.href = "weixin://"; } catch (_) {}
+  closeSmsNotifyModal();
+});
+document.getElementById("smsShareBtn")?.addEventListener("click", async () => {
+  if (!activeSmsPayload) return;
+  const txt = activeSmsPayload.receipt_message || "";
+  if (navigator.share) {
+    try {
+      await navigator.share({ title: "收款雙重對帳通知", text: txt });
+      await recordSmsChannelSent("SHARE");
+      closeSmsNotifyModal();
+      return;
+    } catch (_) {}
+  }
+  if (navigator.clipboard) {
+    await navigator.clipboard.writeText(txt);
+    await recordSmsChannelSent("SHARE");
+    showToast("已複製收款對帳單，請貼上到 WhatsApp / WeChat 發給老闆！");
+    closeSmsNotifyModal();
+  }
+});
+
 document.addEventListener("click", (e) => {
   const btn = e.target.closest("[data-action]");
   if (!btn) return;
@@ -667,6 +766,10 @@ document.addEventListener("click", (e) => {
   const id = btn.dataset.id || "";
   if (action === "pick-service") pickService(id);
   else if (action === "open-reversal") openReversalModal(id);
+  else if (action === "open-sms-notify") {
+    const rec = (state?.records || []).find((r) => r.record_id === id);
+    if (rec) openSmsNotifyModal(rec);
+  }
 });
 
 loadState().catch((e) => showToast(e.message, true));
