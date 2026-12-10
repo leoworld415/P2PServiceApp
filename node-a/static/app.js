@@ -15,7 +15,7 @@ const I18N = {
     catalogPickTitle: "選擇服務項目（目錄版本 v",
     offlineFirst: "離線優先加密",
     recordDetailTitle: "服務明細",
-    labelServiceName: "服務名稱",
+    labelServiceName: "服務項目（下拉選擇）",
     labelDuration: "時長（分鐘）",
     labelPrice: "實收金額",
     labelEstComm: "預估回佣（HALF_UP 整數分）",
@@ -55,7 +55,7 @@ const I18N = {
     btnSubmitReversal: "確認簽發沖銷單",
     pairedYes: "已配對 (Boss Ed25519 + X25519)",
     pairedNo: "未配對",
-    noCatalog: "尚未同步目錄。請先同步或直接手動輸入服務項目。",
+    noCatalog: "尚未同步價目表，請先點右上角「立即同步」以載入老闆端服務列表。",
     noRecords: "尚無服務紀錄。",
     noReceipts: "尚無老闆簽發的結算收據。",
     statusLocal: "本機未傳",
@@ -88,7 +88,7 @@ const I18N = {
     catalogPickTitle: "Service Catalog (v",
     offlineFirst: "Offline-First E2EE",
     recordDetailTitle: "Service Details",
-    labelServiceName: "Service Name",
+    labelServiceName: "Service (Dropdown)",
     labelDuration: "Duration (min)",
     labelPrice: "Actual Price",
     labelEstComm: "Est. Commission (HALF_UP cents)",
@@ -128,7 +128,7 @@ const I18N = {
     btnSubmitReversal: "Sign & Issue Reversal",
     pairedYes: "Paired (Boss Ed25519 + X25519)",
     pairedNo: "Not Paired",
-    noCatalog: "No catalog synced yet. Sync with Node R or enter a service manually.",
+    noCatalog: "No catalog synced yet. Tap Sync Now to load the Boss service list.",
     noRecords: "No service records yet.",
     noReceipts: "No settlement receipts received yet.",
     statusLocal: "LOCAL",
@@ -224,10 +224,28 @@ function updateCommissionPreview() {
 
 function renderCatalog() {
   const grid = document.getElementById("catalogGrid");
+  const sel = document.getElementById("serviceSelect");
   const items = (state && state.catalog) || [];
   if (!items.length) {
     grid.innerHTML = `<div class="empty-state">${t("noCatalog")}</div>`;
+    if (sel) {
+      sel.innerHTML = `<option value="">${lang === "zh" ? "（尚未同步價目表，請先點右上角「立即同步」）" : "(No catalog synced yet — tap Sync Now)"}</option>`;
+      sel.disabled = true;
+    }
     return;
+  }
+  if (sel) {
+    sel.disabled = false;
+    const placeholder = lang === "zh" ? "-- 請選擇服務項目 --" : "-- Select a service --";
+    sel.innerHTML = `<option value="">${placeholder}</option>` + items.map((svc) => {
+      const label = `${escapeHtml(svc.name)} (${svc.default_duration}m · ${fmtMoney(svc.suggested_price_cents)})`;
+      return `<option value="${escapeHtml(svc.service_id)}">${label}</option>`;
+    }).join("");
+    if (selectedServiceId && items.some((s) => s.service_id === selectedServiceId)) {
+      sel.value = selectedServiceId;
+    } else {
+      sel.value = "";
+    }
   }
   grid.innerHTML = items.map((svc) => {
     const commText = svc.commission_type === "PERCENTAGE_BPS"
@@ -245,9 +263,20 @@ function renderCatalog() {
 }
 
 window.pickService = function (serviceId) {
+  const sel = document.getElementById("serviceSelect");
+  if (!serviceId) {
+    selectedServiceId = null;
+    document.getElementById("serviceIdInput").value = "";
+    document.getElementById("serviceNameInput").value = "";
+    if (sel) sel.value = "";
+    updateCommissionPreview();
+    renderCatalog();
+    return;
+  }
   const svc = (state.catalog || []).find((s) => s.service_id === serviceId);
   if (!svc) return;
   selectedServiceId = serviceId;
+  if (sel) sel.value = svc.service_id;
   document.getElementById("serviceIdInput").value = svc.service_id;
   document.getElementById("serviceNameInput").value = svc.name;
   document.getElementById("durationInput").value = svc.default_duration;
@@ -410,12 +439,13 @@ async function loadState() {
 }
 
 async function submitServiceRecord(customerConfirmed) {
+  const serviceId = document.getElementById("serviceIdInput").value.trim();
   const serviceName = document.getElementById("serviceNameInput").value.trim();
   const duration = parseInt(document.getElementById("durationInput").value, 10);
   const priceVal = parseFloat(document.getElementById("priceInput").value);
   const priceCents = Math.round(priceVal * 100);
-  if (!serviceName || isNaN(priceCents) || priceCents <= 0) {
-    showToast("Please enter valid service name and price", true);
+  if (!serviceId || !serviceName || isNaN(priceCents) || priceCents <= 0) {
+    showToast(lang === "zh" ? "請先從下拉列表選擇服務項目並確認金額" : "Please select a service from the dropdown and enter a valid price", true);
     return;
   }
   const cType = document.getElementById("commTypeInput").value || "PERCENTAGE_BPS";
@@ -515,6 +545,9 @@ document.getElementById("langToggle").addEventListener("click", () => {
 
 document.getElementById("syncBtn").addEventListener("click", () => runSync(false));
 document.getElementById("priceInput").addEventListener("input", updateCommissionPreview);
+document.getElementById("serviceSelect")?.addEventListener("change", (e) => {
+  pickService(e.target.value);
+});
 
 document.getElementById("recordForm").addEventListener("submit", (e) => {
   e.preventDefault();
@@ -522,11 +555,12 @@ document.getElementById("recordForm").addEventListener("submit", (e) => {
 });
 
 document.getElementById("customerConfirmOpenBtn").addEventListener("click", () => {
+  const svcId = document.getElementById("serviceIdInput").value.trim();
   const name = document.getElementById("serviceNameInput").value.trim();
   const dur = document.getElementById("durationInput").value;
   const price = Math.round(parseFloat(document.getElementById("priceInput").value || "0") * 100);
-  if (!name || price <= 0) {
-    showToast("Enter service name and price first", true);
+  if (!svcId || !name || price <= 0) {
+    showToast(lang === "zh" ? "請先從下拉列表選擇服務項目" : "Select a service from the dropdown first", true);
     return;
   }
   document.getElementById("cmServiceName").textContent = name;

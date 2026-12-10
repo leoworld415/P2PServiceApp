@@ -80,8 +80,11 @@
 
           <div class="form-grid">
             <label class="field">
-              <span data-i18n="labelServiceName">服務名稱</span>
-              <input id="serviceNameInput" type="text" required placeholder="例如：全身指壓 60 分鐘" />
+              <span data-i18n="labelServiceName">服務項目（下拉選擇）</span>
+              <select id="serviceSelect" required>
+                <option value="">-- 請選擇服務項目 --</option>
+              </select>
+              <input id="serviceNameInput" type="hidden" />
             </label>
             <label class="field">
               <span data-i18n="labelDuration">時長（分鐘）</span>

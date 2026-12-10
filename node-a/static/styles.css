@@ -131,14 +131,15 @@ body {
 }
 .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
 .field span { font-size: 0.84rem; font-weight: 600; color: var(--text); }
-.field input, .mono-textarea {
+.field input, .field select, .mono-textarea {
   width: 100%; padding: 10px 12px; border-radius: 10px;
   border: 1px solid var(--border); font-size: 0.95rem;
   background: #fff; color: var(--text);
 }
-.field input:focus, .mono-textarea:focus {
+.field input:focus, .field select:focus, .mono-textarea:focus {
   outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.14);
 }
+.field select:disabled { background: var(--surface-alt); color: var(--muted); cursor: not-allowed; }
 .readonly-input { background: var(--surface-alt) !important; font-weight: 700; color: var(--primary) !important; }
 .mono-textarea { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 0.78rem; }
 
