@@ -398,13 +398,19 @@ function renderState() {
   document.getElementById("cfgTherapistName").value = p.therapist_name;
   const relayEl = document.getElementById("cfgRelayUrl");
   relayEl.value = p.relay_url;
+  window._nodeARelayUnlocked = false;
   relayEl.disabled = Boolean(p.relay_url_locked);
   const relayHint = document.getElementById("relayUrlLockHint");
+  const unlockBox = document.getElementById("nodeAUnlockRelayBox");
+  if (unlockBox) {
+    unlockBox.open = false;
+    unlockBox.classList.toggle("hidden", !p.relay_url_locked);
+  }
   if (relayHint) {
     relayHint.textContent = p.relay_url_locked
       ? (lang === "zh"
-          ? "🔒 配對完成已鎖定，防止誤改；如需更換中繼機請重新掃碼對碼。"
-          : "🔒 Locked after pairing; re-pair via QR to change Node R.")
+          ? "🔒 配對完成已鎖定，防止誤改；如需更換中繼機請重新掃碼對碼，或展開下方臨時解鎖。"
+          : "🔒 Locked after pairing; re-pair via QR or use Advanced Unlock below.")
       : "";
   }
   if (document.getElementById("cfgBossWhatsapp")) {
@@ -613,15 +619,36 @@ document.getElementById("profileForm").addEventListener("submit", async (e) => {
         therapist_name: document.getElementById("cfgTherapistName").value.trim(),
         ...(document.getElementById("cfgRelayUrl").disabled
           ? {}
-          : { relay_url: document.getElementById("cfgRelayUrl").value.trim() }),
+          : {
+              relay_url: document.getElementById("cfgRelayUrl").value.trim(),
+              allow_relay_url_change: Boolean(window._nodeARelayUnlocked),
+            }),
         boss_whatsapp: document.getElementById("cfgBossWhatsapp")?.value.trim() || "",
         boss_wechat: document.getElementById("cfgBossWechat")?.value.trim() || "",
       }),
     });
+    window._nodeARelayUnlocked = false;
     showToast(t("saved"));
     await loadState();
   } catch (err) {
     showToast(err.message, true);
+  }
+});
+
+document.getElementById("unlockNodeARelayBtn")?.addEventListener("click", () => {
+  const msg = lang === "zh"
+    ? "確定要臨時解鎖「Node R 中繼位址」嗎？\n\n僅建議在路由器重啟更換區網 IP 且無法掃碼時使用。修改並點「儲存設定」後將自動重新鎖定。"
+    : "Temporarily unlock Node R Relay URL for this save? Only use if your store router changed the LAN IP and you cannot scan QR.";
+  if (!confirm(msg)) return;
+  window._nodeARelayUnlocked = true;
+  const relayEl = document.getElementById("cfgRelayUrl");
+  relayEl.disabled = false;
+  relayEl.focus();
+  const relayHint = document.getElementById("relayUrlLockHint");
+  if (relayHint) {
+    relayHint.textContent = lang === "zh"
+      ? "🔓 已臨時解鎖（請輸入新位址後點「儲存設定」，儲存後將自動重新鎖定）"
+      : "🔓 Temporarily unlocked — save to re-lock automatically.";
   }
 });
 

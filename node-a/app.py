@@ -23,7 +23,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Generator
 from urllib.parse import quote
@@ -216,6 +216,7 @@ class ProfileUpdateRequest(BaseModel):
     device_id: str | None = Field(default=None, min_length=1, max_length=64)
     therapist_name: str | None = Field(default=None, min_length=1, max_length=120)
     relay_url: str | None = Field(default=None, min_length=4, max_length=256)
+    allow_relay_url_change: bool = False
     boss_whatsapp: str | None = Field(default=None, max_length=40)
     boss_wechat: str | None = Field(default=None, max_length=80)
     preferred_notify_channel: str | None = Field(default=None, max_length=20)
@@ -270,6 +271,21 @@ def _clean_phone_digits(raw: str) -> str:
     return "".join(ch for ch in (raw or "") if ch.isdigit())
 
 
+def _format_hkt(client_timestamp: str) -> str:
+    raw = (client_timestamp or "").strip()
+    if not raw:
+        return ""
+    try:
+        iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        hkt = dt.astimezone(timezone(timedelta(hours=8)))
+        return hkt.strftime("%Y-%m-%d %H:%M:%S (HKT)")
+    except Exception:
+        return raw[:19].replace("T", " ")
+
+
 def _build_dual_receipt(
     *,
     record_id: str,
@@ -284,12 +300,19 @@ def _build_dual_receipt(
     therapist_name: str,
     device_id: str,
     boss_whatsapp: str,
+    shop_name: str = "",
 ) -> tuple[str, str, str]:
     verify_code = f"CHK-{record_hash[:8].upper()}"
     amt = f"${custom_price_cents / 100:.2f}"
     pm_up = (payment_method or "CASH").upper()
     pm_label = PAYMENT_METHOD_LABELS.get(pm_up, pm_up)
-    header = "💰【收款雙重對帳通知】" if record_type == "SERVICE" else "↩️【沖銷單雙重對帳通知】"
+    shop_clean = (shop_name or "").strip()
+    prefix = f"{shop_clean} · " if shop_clean else ""
+    header = (
+        f"💰【{prefix}收款雙重對帳通知】"
+        if record_type == "SERVICE"
+        else f"↩️【{prefix}沖銷單雙重對帳通知】"
+    )
     lines = [
         header,
         f"技師：{therapist_name} ({device_id})",
@@ -298,7 +321,7 @@ def _build_dual_receipt(
         f"序號：#{seq_no}",
         f"單號：{record_id}",
         f"對帳碼：{verify_code}",
-        f"時間：{client_timestamp[:19].replace('T', ' ')}",
+        f"時間：{_format_hkt(client_timestamp)}",
     ]
     if note:
         lines.append(f"備註：{note}")
@@ -387,6 +410,7 @@ def create_app(settings: NodeASettings | None = None) -> FastAPI:
         with connect(current.db_path) as conn:
             dev_id_cur = _get_cfg(conn, "device_id")
             t_name_cur = _get_cfg(conn, "therapist_name")
+            shop_name_cur = _get_cfg(conn, "shop_name", "")
             boss_wa = _get_cfg(conn, "boss_whatsapp", "")
             boss_wc = _get_cfg(conn, "boss_wechat", "")
             pref_chan = _get_cfg(conn, "preferred_notify_channel", "WHATSAPP")
@@ -407,6 +431,7 @@ def create_app(settings: NodeASettings | None = None) -> FastAPI:
                     therapist_name=t_name_cur,
                     device_id=dev_id_cur,
                     boss_whatsapp=boss_wa,
+                    shop_name=shop_name_cur,
                 )
                 records.append(
                     {
@@ -486,6 +511,7 @@ def create_app(settings: NodeASettings | None = None) -> FastAPI:
                     "can_change_device_id": len(records) == 0,
                     "boss_whatsapp": boss_wa,
                     "boss_wechat": boss_wc,
+                    "shop_name": shop_name_cur,
                     "preferred_notify_channel": pref_chan,
                 },
                 "pairing": {
@@ -536,10 +562,10 @@ def create_app(settings: NodeASettings | None = None) -> FastAPI:
                     (_get_cfg(conn, "boss_verify_pub_key") and _get_cfg(conn, "boss_encrypt_pub_key"))
                     or _get_cfg(conn, "relay_verify_pub_key")
                 )
-                if is_locked and new_url != cur_url:
+                if is_locked and new_url != cur_url and not req.allow_relay_url_change:
                     raise HTTPException(
                         status_code=400,
-                        detail="Node R address is locked after pairing. Please re-pair via QR to change it.",
+                        detail="Node R address is locked after pairing. Re-pair via QR or use Advanced Unlock.",
                     )
                 _set_cfg(conn, "relay_url", new_url)
             if req.boss_whatsapp is not None:
@@ -783,6 +809,7 @@ def create_app(settings: NodeASettings | None = None) -> FastAPI:
             )
             boss_wa = _get_cfg(conn, "boss_whatsapp", "")
             boss_wc = _get_cfg(conn, "boss_wechat", "")
+            shop_name_cur = _get_cfg(conn, "shop_name", "")
             t_name_cur = _get_cfg(conn, "therapist_name", device_id)
 
         verify_code, receipt_msg, wa_url = _build_dual_receipt(
@@ -798,6 +825,7 @@ def create_app(settings: NodeASettings | None = None) -> FastAPI:
             therapist_name=t_name_cur,
             device_id=device_id,
             boss_whatsapp=boss_wa,
+            shop_name=shop_name_cur,
         )
 
         return {
@@ -1018,6 +1046,8 @@ def create_app(settings: NodeASettings | None = None) -> FastAPI:
                                 _set_cfg(conn, "boss_whatsapp", str(cat_obj["boss_whatsapp"]).strip())
                             if cat_obj.get("boss_wechat"):
                                 _set_cfg(conn, "boss_wechat", str(cat_obj["boss_wechat"]).strip())
+                            if cat_obj.get("shop_name"):
+                                _set_cfg(conn, "shop_name", str(cat_obj["shop_name"]).strip())
                             report["catalog_updated"] = True
                             report["catalog_version"] = new_ver
 

@@ -189,6 +189,12 @@
                 <span data-i18n="labelRelayUrl">Node R 中繼位址</span>
                 <input id="cfgRelayUrl" type="url" required />
                 <small id="relayUrlLockHint" class="hint-text"></small>
+                <details id="nodeAUnlockRelayBox" class="hidden" style="margin-top:4px;">
+                  <summary style="cursor:pointer;font-size:0.8rem;color:#64748b;">⚙️ 無相機或路由器換 IP？臨時解鎖修改位址</summary>
+                  <div style="margin-top:6px;">
+                    <button type="button" id="unlockNodeARelayBtn" class="btn btn-secondary btn-sm">🔓 解除中繼位址鎖定（僅限本次儲存）</button>
+                  </div>
+                </details>
               </label>
               <label class="field">
                 <span>老闆 WhatsApp 電話（含國碼，例如 85291234567，同步目錄會自動帶入）</span>

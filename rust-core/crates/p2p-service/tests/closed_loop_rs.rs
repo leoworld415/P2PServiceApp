@@ -500,9 +500,13 @@ async fn test_rust_android_node_r_one_scan_qr_pairing_closed_loop() {
     assert_eq!(b_st["summary"]["total_revenue_cents"], 12000);
 
     // 7. Dual-Channel WhatsApp / WeChat Reconciliation:
-    // Boss configures WhatsApp + publishes catalog -> Therapist syncs -> collects FPS payment -> Boss verifies SMS
+    // Boss configures shop_name + WhatsApp + publishes catalog -> Therapist syncs -> collects FPS payment -> Boss verifies SMS
     http.post(format!("{b_url}/api/node-b/config"))
-        .json(&json!({ "boss_whatsapp": "+852 9123-4567", "boss_wechat": "boss_wx_888" }))
+        .json(&json!({
+            "shop_name": "LEO 養生旗艦店",
+            "boss_whatsapp": "+852 9123-4567",
+            "boss_wechat": "boss_wx_888"
+        }))
         .send()
         .await
         .unwrap();
@@ -523,7 +527,8 @@ async fn test_rust_android_node_r_one_scan_qr_pairing_closed_loop() {
             "duration_minutes": 90,
             "custom_price_cents": 18000,
             "payment_method": "FPS",
-            "customer_confirmed": true
+            "customer_confirmed": true,
+            "client_timestamp": "2026-12-10T09:15:30+00:00"
         }))
         .send()
         .await
@@ -534,6 +539,8 @@ async fn test_rust_android_node_r_one_scan_qr_pairing_closed_loop() {
     let rec_id = r_pay["record_id"].as_str().unwrap().to_string();
     let r_msg = r_pay["receipt_message"].as_str().unwrap().to_string();
     assert!(r_pay["whatsapp_url"].as_str().unwrap().starts_with("https://wa.me/85291234567?text="));
+    assert!(r_msg.contains("【LEO 養生旗艦店 · 收款雙重對帳通知】"));
+    assert!(r_msg.contains("2026-12-10 17:15:30 (HKT)"));
 
     http.post(format!("{a_url}/api/node-a/records/{rec_id}/notify-sent"))
         .json(&json!({ "channel": "WHATSAPP" }))
@@ -580,4 +587,24 @@ async fn test_rust_android_node_r_one_scan_qr_pairing_closed_loop() {
     assert_eq!(rec_chk["matched_count"], 1);
     assert_eq!(rec_chk["mismatched_count"], 1);
     assert_eq!(rec_chk["missing_count"], 1);
+
+    // 8. Router IP change recovery: explicit allow_relay_url_change unlocks relay_url without losing pairing
+    assert_eq!(
+        http.post(format!("{b_url}/api/node-b/config"))
+            .json(&json!({ "relay_url": "http://192.168.1.25:8000", "allow_relay_url_change": true }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        http.post(format!("{a_url}/api/node-a/config/profile"))
+            .json(&json!({ "relay_url": "http://192.168.1.25:8000", "allow_relay_url_change": true }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
 }

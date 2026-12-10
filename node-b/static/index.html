@@ -234,6 +234,12 @@
                 <span data-i18n="labelRelayUrl">Node R 位址</span>
                 <input id="cfgRelayUrl" type="url" required />
                 <small id="bossRelayLockHint" class="hint-text"></small>
+                <details id="bossUnlockRelayBox" class="hidden" style="margin-top:4px;">
+                  <summary style="cursor:pointer;font-size:0.8rem;color:#64748b;">⚙️ 無鏡頭桌機 / 路由器換 IP？解除中繼位址鎖定</summary>
+                  <div style="margin-top:6px;">
+                    <button type="button" id="unlockBossRelayBtn" class="btn btn-secondary btn-sm">🔓 驗證並解除中繼位址鎖定</button>
+                  </div>
+                </details>
               </label>
               <label class="field">
                 <span>老闆 WhatsApp 收款對帳電話（含國碼，如 85291234567）</span>

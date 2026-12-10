@@ -702,11 +702,15 @@ def test_whatsapp_wechat_dual_channel_reconciliation(network):
     """Therapist collects payment -> WhatsApp/WeChat receipt -> Boss dual-reconcile catches MATCH, MISMATCH & MISSING."""
     a1, b = network["a1"], network["b"]
 
-    # 1. Boss configures WhatsApp + WeChat and publishes signed catalog -> auto-propagates to Therapist!
+    # 1. Boss configures shop_name + WhatsApp + WeChat and publishes signed catalog -> auto-propagates to Therapist!
     assert (
         b.post(
             "/api/node-b/config",
-            json={"boss_whatsapp": "+852 9123-4567", "boss_wechat": "boss_wx_888"},
+            json={
+                "shop_name": "LEO 養生旗艦店",
+                "boss_whatsapp": "+852 9123-4567",
+                "boss_wechat": "boss_wx_888",
+            },
         ).status_code
         == 200
     )
@@ -716,8 +720,9 @@ def test_whatsapp_wechat_dual_channel_reconciliation(network):
     a_prof = a1.get("/api/node-a/state").json()["profile"]
     assert a_prof["boss_whatsapp"] == "+852 9123-4567"
     assert a_prof["boss_wechat"] == "boss_wx_888"
+    assert a_prof["shop_name"] == "LEO 養生旗艦店"
 
-    # 2. Therapist collects FPS payment $120.00 -> gets WhatsApp deep link + CHK code
+    # 2. Therapist collects FPS payment $120.00 -> gets WhatsApp deep link + CHK code + HKT + white-label shop name
     r1 = a1.post(
         "/api/node-a/records",
         json={
@@ -727,10 +732,13 @@ def test_whatsapp_wechat_dual_channel_reconciliation(network):
             "custom_price_cents": 12000,
             "payment_method": "FPS",
             "customer_confirmed": True,
+            "client_timestamp": "2026-12-10T09:15:30+00:00",
         },
     ).json()
     assert r1["verify_code"].startswith("CHK-")
     assert r1["whatsapp_url"].startswith("https://wa.me/85291234567?text=")
+    assert "【LEO 養生旗艦店 · 收款雙重對帳通知】" in r1["receipt_message"]
+    assert "2026-12-10 17:15:30 (HKT)" in r1["receipt_message"]
     assert r1["record_id"] in r1["receipt_message"]
     assert r1["verify_code"] in r1["receipt_message"]
 
@@ -780,3 +788,66 @@ def test_whatsapp_wechat_dual_channel_reconciliation(network):
     row1 = next(x for x in b_state["ledger"] if x["record_id"] == r1["record_id"])
     assert row1["dual_reconciled_channel"] == "WHATSAPP"
     assert row1["payment_method"] == "FPS"
+
+
+def test_relay_url_advanced_unlock_with_boss_pin(tmp_path):
+    """Router IP change recovery: locked relay_url requires explicit unlock (and Boss PIN on Node B when PIN is set)."""
+    r_settings = node_r_mod.Settings(
+        db_path=str(tmp_path / "unlock_r.db"),
+        enforce_cidr=False,
+        min_free_bytes=0,
+    )
+    with TestClient(node_r_mod.create_app(r_settings)) as r_client:
+        bridge = _TestClientBridgeTransport(r_client)
+        b_settings = node_b_mod.NodeBSettings(
+            db_path=str(tmp_path / "unlock_b.db"),
+            default_relay_url="http://192.168.1.10:8000",
+            boss_pin="246810",
+            http_transport=bridge,
+        )
+        a_settings = node_a_mod.NodeASettings(
+            db_path=str(tmp_path / "unlock_a.db"),
+            default_device_id="T3001",
+            default_relay_url="http://192.168.1.10:8000",
+            http_transport=bridge,
+        )
+        with TestClient(node_b_mod.create_app(b_settings)) as b_client, TestClient(
+            node_a_mod.create_app(a_settings)
+        ) as a_client:
+            assert b_client.post("/api/node-b/auth/login", json={"pin": "246810"}).status_code == 200
+            k1 = r_client.get("/api/v2/pairing/kiosk-state").json()
+            assert b_client.post(
+                "/api/node-b/pairing/claim-relay", json={"qr_json": k1["boss_qr"]["payload_json"]}
+            ).status_code == 200
+            k2 = r_client.get("/api/v2/pairing/kiosk-state").json()
+            assert a_client.post(
+                "/api/node-a/pairing/claim-relay", json={"qr_json": k2["therapist_qr"]["payload_json"]}
+            ).status_code == 200
+
+            # Silent change still blocked (400)
+            assert b_client.post("/api/node-b/config", json={"relay_url": "http://192.168.1.25:8000"}).status_code == 400
+            assert a_client.post("/api/node-a/config/profile", json={"relay_url": "http://192.168.1.25:8000"}).status_code == 400
+
+            # Node B unlock with wrong/missing Boss PIN -> 401
+            assert b_client.post(
+                "/api/node-b/config",
+                json={"relay_url": "http://192.168.1.25:8000", "allow_relay_url_change": True, "boss_pin": "000000"},
+            ).status_code == 401
+
+            # Node B unlock with valid Boss PIN -> 200, URL updated while relay_url_locked stays True
+            assert b_client.post(
+                "/api/node-b/config",
+                json={"relay_url": "http://192.168.1.25:8000", "allow_relay_url_change": True, "boss_pin": "246810"},
+            ).status_code == 200
+            b_prof = b_client.get("/api/node-b/state").json()["profile"]
+            assert b_prof["relay_url"] == "http://192.168.1.25:8000"
+            assert b_prof["relay_url_locked"] is True
+
+            # Node A explicit advanced unlock -> 200, URL updated while relay_url_locked stays True
+            assert a_client.post(
+                "/api/node-a/config/profile",
+                json={"relay_url": "http://192.168.1.25:8000", "allow_relay_url_change": True},
+            ).status_code == 200
+            a_prof = a_client.get("/api/node-a/state").json()["profile"]
+            assert a_prof["relay_url"] == "http://192.168.1.25:8000"
+            assert a_prof["relay_url_locked"] is True

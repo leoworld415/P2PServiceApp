@@ -625,6 +625,9 @@ async fn serve_manifest() -> Response {
 struct BossConfigReq {
     shop_name: Option<String>,
     relay_url: Option<String>,
+    #[serde(default)]
+    allow_relay_url_change: bool,
+    boss_pin: Option<String>,
     boss_device_id: Option<String>,
     boss_whatsapp: Option<String>,
     boss_wechat: Option<String>,
@@ -1177,10 +1180,22 @@ async fn update_config(
         if !get_cfg(&conn, "relay_verify_pub_key", "").is_empty()
             && new_url != cur_url.trim().trim_end_matches('/')
         {
-            return json_err(
-                StatusCode::BAD_REQUEST,
-                "Node R address is locked after pairing. Please re-pair via QR to change it.",
-            );
+            if !req.allow_relay_url_change {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "Node R address is locked after pairing. Re-pair via QR or use Advanced Unlock.",
+                );
+            }
+            let pin_hash = get_cfg(&conn, "boss_pin_hash", "");
+            if !pin_hash.is_empty() {
+                let provided = req.boss_pin.as_deref().unwrap_or("").trim();
+                if !verify_pin(provided, &pin_hash) {
+                    return json_err(
+                        StatusCode::UNAUTHORIZED,
+                        "Valid Boss PIN is required to unlock and change Node R address.",
+                    );
+                }
+            }
         }
         let _ = set_cfg(&conn, "relay_url", new_url);
     }
@@ -1942,6 +1957,7 @@ async fn publish_catalog(State(state): State<Arc<AppState>>) -> Response {
         let payload_obj = json!({
             "version": new_ver,
             "published_at": Utc::now().to_rfc3339(),
+            "shop_name": get_cfg(&conn, "shop_name", ""),
             "boss_whatsapp": get_cfg(&conn, "boss_whatsapp", ""),
             "boss_wechat": get_cfg(&conn, "boss_wechat", ""),
             "services": services,

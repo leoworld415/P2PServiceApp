@@ -495,6 +495,8 @@ def _therapist_financials(conn: sqlite3.Connection, device_id: str) -> dict[str,
 class BossConfigUpdate(BaseModel):
     shop_name: str | None = None
     relay_url: str | None = None
+    allow_relay_url_change: bool = False
+    boss_pin: str | None = None
     boss_device_id: str | None = None
     boss_whatsapp: str | None = None
     boss_wechat: str | None = None
@@ -863,10 +865,17 @@ def create_app(settings: NodeBSettings | None = None) -> FastAPI:
                 new_url = req.relay_url.strip().rstrip("/")
                 cur_url = _get_cfg(conn, "relay_url").strip().rstrip("/")
                 if _get_cfg(conn, "relay_verify_pub_key") and new_url != cur_url:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="Node R address is locked after pairing. Please re-pair via QR to change it.",
-                    )
+                    if not req.allow_relay_url_change:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Node R address is locked after pairing. Re-pair via QR or use Advanced Unlock.",
+                        )
+                    pin_hash = _get_cfg(conn, "boss_pin_hash", "")
+                    if pin_hash and not verify_pin((req.boss_pin or "").strip(), pin_hash):
+                        raise HTTPException(
+                            status_code=401,
+                            detail="Valid Boss PIN is required to unlock and change Node R address.",
+                        )
                 _set_cfg(conn, "relay_url", new_url)
             if req.boss_device_id is not None:
                 _set_cfg(conn, "boss_device_id", req.boss_device_id.strip())
@@ -1516,6 +1525,7 @@ def create_app(settings: NodeBSettings | None = None) -> FastAPI:
             payload_obj = {
                 "version": new_ver,
                 "published_at": datetime.now(timezone.utc).isoformat(),
+                "shop_name": _get_cfg(conn, "shop_name", ""),
                 "boss_whatsapp": _get_cfg(conn, "boss_whatsapp", ""),
                 "boss_wechat": _get_cfg(conn, "boss_wechat", ""),
                 "services": services,

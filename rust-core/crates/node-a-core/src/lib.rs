@@ -16,7 +16,7 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use chrono::Utc;
+use chrono::{DateTime, FixedOffset, Utc};
 use p2p_crypto::{
     calculate_commission_cents, ed25519_verify_hex, generate_ed25519_keypair,
     generate_x25519_keypair, is_safe_id, make_qr_svg, open_envelope, seal_envelope,
@@ -161,6 +161,19 @@ fn pm_label(pm: &str) -> &str {
     }
 }
 
+fn format_hkt(client_timestamp: &str) -> String {
+    let raw = client_timestamp.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+        if let Some(hkt) = FixedOffset::east_opt(8 * 3600) {
+            return dt.with_timezone(&hkt).format("%Y-%m-%d %H:%M:%S (HKT)").to_string();
+        }
+    }
+    raw.chars().take(19).collect::<String>().replace('T', " ")
+}
+
 fn build_dual_receipt(
     record_id: &str,
     seq_no: i64,
@@ -174,6 +187,7 @@ fn build_dual_receipt(
     therapist_name: &str,
     device_id: &str,
     boss_whatsapp: &str,
+    shop_name: &str,
 ) -> (String, String, String) {
     let prefix: String = record_hash.chars().take(8).collect::<String>().to_ascii_uppercase();
     let verify_code = format!("CHK-{prefix}");
@@ -185,21 +199,28 @@ fn build_dual_receipt(
     } else {
         payment_method.to_ascii_uppercase()
     };
+    let shop_clean = shop_name.trim();
     let header = if record_type == "SERVICE" {
-        "💰【收款雙重對帳通知】"
+        if shop_clean.is_empty() {
+            "💰【收款雙重對帳通知】".to_string()
+        } else {
+            format!("💰【{shop_clean} · 收款雙重對帳通知】")
+        }
+    } else if shop_clean.is_empty() {
+        "↩️【沖銷單雙重對帳通知】".to_string()
     } else {
-        "↩️【沖銷單雙重對帳通知】"
+        format!("↩️【{shop_clean} · 沖銷單雙重對帳通知】")
     };
-    let ts_short: String = client_timestamp.chars().take(19).collect::<String>().replace('T', " ");
+    let ts_hkt = format_hkt(client_timestamp);
     let mut lines = vec![
-        header.to_string(),
+        header,
         format!("技師：{therapist_name} ({device_id})"),
         format!("項目：{service_name}"),
         format!("實收：{amt}（{}）", pm_label(&pm_up)),
         format!("序號：#{seq_no}"),
         format!("單號：{record_id}"),
         format!("對帳碼：{verify_code}"),
-        format!("時間：{ts_short}"),
+        format!("時間：{ts_hkt}"),
     ];
     if !note.is_empty() {
         lines.push(format!("備註：{note}"));
@@ -417,6 +438,8 @@ struct ProfileUpdateReq {
     device_id: Option<String>,
     therapist_name: Option<String>,
     relay_url: Option<String>,
+    #[serde(default)]
+    allow_relay_url_change: bool,
     boss_whatsapp: Option<String>,
     boss_wechat: Option<String>,
     preferred_notify_channel: Option<String>,
@@ -486,6 +509,7 @@ async fn get_state(State(state): State<Arc<AppState>>) -> Response {
 
     let device_id_cur = get_cfg(&conn, "device_id", "");
     let therapist_name_cur = get_cfg(&conn, "therapist_name", "");
+    let shop_name_cur = get_cfg(&conn, "shop_name", "");
     let boss_whatsapp = get_cfg(&conn, "boss_whatsapp", "");
     let boss_wechat = get_cfg(&conn, "boss_wechat", "");
     let preferred_notify_channel = get_cfg(&conn, "preferred_notify_channel", "WHATSAPP");
@@ -517,6 +541,7 @@ async fn get_state(State(state): State<Arc<AppState>>) -> Response {
                     &therapist_name_cur,
                     &device_id_cur,
                     &boss_whatsapp,
+                    &shop_name_cur,
                 );
                 Ok(json!({
                     "record_id": rec_id,
@@ -658,6 +683,7 @@ async fn get_state(State(state): State<Arc<AppState>>) -> Response {
             "can_change_device_id": records.is_empty(),
             "boss_whatsapp": boss_whatsapp,
             "boss_wechat": boss_wechat,
+            "shop_name": shop_name_cur,
             "preferred_notify_channel": preferred_notify_channel,
             "engine": "rust-core-2.1"
         },
@@ -720,10 +746,10 @@ async fn update_profile(
         let is_locked = (!get_cfg(&conn, "boss_verify_pub_key", "").is_empty()
             && !get_cfg(&conn, "boss_encrypt_pub_key", "").is_empty())
             || !get_cfg(&conn, "relay_verify_pub_key", "").is_empty();
-        if is_locked && new_url != cur_url.trim().trim_end_matches('/') {
+        if is_locked && new_url != cur_url.trim().trim_end_matches('/') && !req.allow_relay_url_change {
             return json_err(
                 StatusCode::BAD_REQUEST,
-                "Node R address is locked after pairing. Please re-pair via QR to change it.",
+                "Node R address is locked after pairing. Re-pair via QR or use Advanced Unlock.",
             );
         }
         let _ = set_cfg(&conn, "relay_url", new_url);
@@ -1073,6 +1099,7 @@ async fn create_record(
 
     let boss_wa = get_cfg(&conn, "boss_whatsapp", "");
     let boss_wc = get_cfg(&conn, "boss_wechat", "");
+    let shop_name_cur = get_cfg(&conn, "shop_name", "");
     let t_name = get_cfg(&conn, "therapist_name", &device_id);
     let (vcode, rmsg, wa_url) = build_dual_receipt(
         &record_id,
@@ -1087,6 +1114,7 @@ async fn create_record(
         &t_name,
         &device_id,
         &boss_wa,
+        &shop_name_cur,
     );
 
     Json(json!({
@@ -1372,6 +1400,9 @@ async fn sync_with_relay(State(state): State<Arc<AppState>>) -> Response {
                         }
                         if let Some(wc) = cat_obj["boss_wechat"].as_str().filter(|s| !s.trim().is_empty()) {
                             let _ = set_cfg(&conn, "boss_wechat", wc.trim());
+                        }
+                        if let Some(sn) = cat_obj["shop_name"].as_str().filter(|s| !s.trim().is_empty()) {
+                            let _ = set_cfg(&conn, "shop_name", sn.trim());
                         }
                         catalog_updated = true;
                         cur_cat_ver = new_ver;

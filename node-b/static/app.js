@@ -448,13 +448,20 @@ function renderState() {
   document.getElementById("cfgShopName").value = p.shop_name;
   const bRelayEl = document.getElementById("cfgRelayUrl");
   bRelayEl.value = p.relay_url;
+  window._bossRelayUnlocked = false;
+  window._bossRelayUnlockPin = "";
   bRelayEl.disabled = Boolean(p.relay_url_locked);
   const bRelayHint = document.getElementById("bossRelayLockHint");
+  const bUnlockBox = document.getElementById("bossUnlockRelayBox");
+  if (bUnlockBox) {
+    bUnlockBox.open = false;
+    bUnlockBox.classList.toggle("hidden", !p.relay_url_locked);
+  }
   if (bRelayHint) {
     bRelayHint.textContent = p.relay_url_locked
       ? (lang === "zh"
-          ? "🔒 已配對鎖定，防止誤改；如需更換 Node R 請使用上方重新掃碼對碼。"
-          : "🔒 Locked after pairing; scan Boss QR above to re-pair.")
+          ? "🔒 已配對鎖定，防止誤改；如需更換 Node R 請重新掃碼對碼，或展開下方驗證解鎖。"
+          : "🔒 Locked after pairing; scan Boss QR or use Advanced Unlock below.")
       : "";
   }
   if (document.getElementById("cfgBossWhatsapp")) {
@@ -628,15 +635,53 @@ document.getElementById("bossConfigForm").addEventListener("submit", async (e) =
         shop_name: document.getElementById("cfgShopName").value.trim(),
         ...(document.getElementById("cfgRelayUrl").disabled
           ? {}
-          : { relay_url: document.getElementById("cfgRelayUrl").value.trim() }),
+          : {
+              relay_url: document.getElementById("cfgRelayUrl").value.trim(),
+              allow_relay_url_change: Boolean(window._bossRelayUnlocked),
+              ...(window._bossRelayUnlockPin ? { boss_pin: window._bossRelayUnlockPin } : {}),
+            }),
         boss_whatsapp: document.getElementById("cfgBossWhatsapp")?.value.trim() || "",
         boss_wechat: document.getElementById("cfgBossWechat")?.value.trim() || "",
       }),
     });
+    window._bossRelayUnlocked = false;
+    window._bossRelayUnlockPin = "";
     await loadState();
     showToast("Settings saved");
   } catch (err) {
     showToast(err.message, true);
+  }
+});
+
+document.getElementById("unlockBossRelayBtn")?.addEventListener("click", () => {
+  const pinEnabled = Boolean(state?.profile?.pin_enabled);
+  let pinVal = "";
+  if (pinEnabled) {
+    const entered = prompt(
+      lang === "zh"
+        ? "請輸入老闆 PIN 碼以臨時解除「Node R 位址」鎖定（僅供路由器換 IP 補救使用）："
+        : "Enter Boss PIN to temporarily unlock Node R address:"
+    );
+    if (entered === null || !entered.trim()) return;
+    pinVal = entered.trim();
+  } else {
+    const ok = confirm(
+      lang === "zh"
+        ? "確定要臨時解除「Node R 位址」鎖定嗎？\n\n僅建議在無鏡頭桌機或路由器重啟更換 IP 時使用，儲存後將自動重新鎖定。"
+        : "Temporarily unlock Node R address for this save? It will re-lock automatically after saving."
+    );
+    if (!ok) return;
+  }
+  window._bossRelayUnlocked = true;
+  window._bossRelayUnlockPin = pinVal;
+  const bRelayEl = document.getElementById("cfgRelayUrl");
+  bRelayEl.disabled = false;
+  bRelayEl.focus();
+  const bRelayHint = document.getElementById("bossRelayLockHint");
+  if (bRelayHint) {
+    bRelayHint.textContent = lang === "zh"
+      ? "🔓 已臨時解鎖（請修改新 IP 後點「儲存設定」，儲存後將自動重新鎖定）"
+      : "🔓 Temporarily unlocked — save to re-lock automatically.";
   }
 });
 
