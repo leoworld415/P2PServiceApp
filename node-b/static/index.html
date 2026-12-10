@@ -208,19 +208,19 @@
 
         <div class="two-col">
           <div class="card">
-            <h2 data-i18n="bossPairingTitle">1. 老闆端配對碼（供技師 Node A 匯入）</h2>
-            <p class="hint-text" data-i18n="bossPairingDesc">包含老闆 Ed25519/X25519 公鑰與 Node R 連線資訊。</p>
+            <h2 data-i18n="bossPairingTitle">1. 老闆端配對 QR Code（供技師掃描）</h2>
+            <p class="hint-text">讓技師端掃描下方 QR Code 即可完成配對，私鑰與 24 字助記詞絕不包含在內。</p>
             <div id="bossQrBox" class="qr-box"></div>
-            <textarea id="bossPairingJson" rows="4" readonly class="mono-textarea"></textarea>
+            <textarea id="bossPairingJson" class="hidden" readonly></textarea>
             <div class="btn-row">
-              <button type="button" id="copyBossPairingBtn" class="btn btn-secondary btn-sm" data-i18n="btnCopyBossPairing">複製老闆配對 JSON</button>
+              <button type="button" id="copyBossPairingBtn" class="btn btn-secondary btn-sm" data-i18n="btnCopyBossPairing">📋 複製老闆配對碼</button>
             </div>
 
-            <hr class="divider" />
-
-            <h3 data-i18n="bootstrapCliTitle">Node R 首次 Bootstrap 指令</h3>
-            <p class="hint-text" data-i18n="bootstrapCliDesc">若尚未在 Node R 註冊此老闆裝置，請於 Node R 執行：</p>
-            <textarea id="bootstrapCliBox" rows="3" readonly class="mono-textarea"></textarea>
+            <details style="margin-top:12px;">
+              <summary style="cursor:pointer;font-size:0.84rem;color:#64748b;font-weight:600;">⚙️ 進階技術指令（Node R 手動註冊指令 · IT 專用）</summary>
+              <p class="hint-text" style="margin-top:8px;" data-i18n="bootstrapCliDesc">若尚未透過掃碼註冊此老闆裝置，可於 Node R 手動執行：</p>
+              <textarea id="bootstrapCliBox" rows="3" readonly class="mono-textarea"></textarea>
+            </details>
 
             <hr class="divider" />
 

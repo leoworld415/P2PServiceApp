@@ -198,42 +198,45 @@
                 <button type="submit" class="btn btn-primary btn-sm" data-i18n="btnSaveProfile">儲存設定</button>
                 <button type="button" id="pingRelayBtn" class="btn btn-secondary btn-sm" data-i18n="btnPingRelay">測試 Node R 連線</button>
               </div>
-              <div id="relayHealthResult" class="mono-box hidden"></div>
+              <div id="relayHealthResult" class="hidden" style="margin-top:10px;padding:10px 12px;border-radius:10px;font-size:0.88rem;line-height:1.5;"></div>
             </form>
 
             <div class="key-meta">
-              <div><span data-i18n="keyVerify">Ed25519 驗簽公鑰</span><code id="metaVerifyPub"></code></div>
-              <div><span data-i18n="keyEncrypt">X25519 加密公鑰</span><code id="metaEncryptPub"></code></div>
+              <div><span>端到端加密保護</span><code id="metaCryptoGuard">🔒 已啟用（金鑰安全保存在本機）</code></div>
               <div><span data-i18n="keyBossStatus">老闆端配對狀態</span><code id="metaBossStatus"></code></div>
-              <div><span data-i18n="keyClockOffset">時鐘補償 (Clock Offset)</span><code id="metaClockOffset">0s</code></div>
+              <div><span data-i18n="keyClockOffset">時鐘同步狀態</span><code id="metaClockOffset">正常 (0s)</code></div>
             </div>
           </div>
 
           <div class="card">
             <h2>📷 掃描舊 Android 手機 (Node R) 技師 QR 一鍵配對</h2>
-            <p class="hint-text">直接對準櫃檯舊 Android 手機上的「技師配對 QR」，一掃即可自動加入中繼白名單並鎖定老闆公鑰！</p>
+            <p class="hint-text">直接對準櫃檯舊 Android 手機上的「技師配對 QR」，一掃即可自動完成配對，免輸入任何設定！</p>
             <div class="btn-row" style="margin-bottom:8px;">
               <button type="button" id="scanRelayQrBtn" class="btn btn-primary btn-sm">📷 開啟相機掃碼配對</button>
               <button type="button" id="stopScanRelayBtn" class="btn btn-ghost btn-sm hidden">關閉相機</button>
             </div>
             <video id="relayQrVideo" class="hidden" playsinline style="width:100%;max-height:240px;border-radius:10px;background:#000;margin-bottom:8px;"></video>
-            <textarea id="relayPairInput" rows="3" class="mono-textarea" placeholder='掃碼自動填入，或貼上 Node R 技師配對碼 JSON...'></textarea>
-            <button type="button" id="claimRelayPairBtn" class="btn btn-primary btn-sm" style="margin-top:6px;">✅ 立即完成掃碼配對</button>
 
             <hr class="divider" />
 
-            <h2 data-i18n="myPairingTitle">1. 技師配對碼（交給老闆端登記）</h2>
-            <p class="hint-text" data-i18n="myPairingDesc">僅包含公鑰，私鑰永遠留在本機 SQLite。</p>
+            <h2 data-i18n="myPairingTitle">本機配對 QR Code（給老闆掃描用）</h2>
+            <p class="hint-text">讓老闆端直接掃描下方 QR Code 即可登記，無需查看或傳送任何金鑰文字。</p>
             <div id="myQrContainer" class="qr-box"></div>
-            <textarea id="myPairingJson" rows="4" readonly class="mono-textarea"></textarea>
-            <button type="button" id="copyMyPairingBtn" class="btn btn-secondary btn-sm" data-i18n="btnCopyPairing">複製技師配對 JSON</button>
+            <textarea id="myPairingJson" class="hidden" readonly></textarea>
+            <button type="button" id="copyMyPairingBtn" class="btn btn-secondary btn-sm" data-i18n="btnCopyPairing">📋 複製配對碼</button>
 
-            <hr class="divider" />
+            <details style="margin-top:16px;padding-top:10px;border-top:1px dashed #cbd5e1;">
+              <summary style="cursor:pointer;font-size:0.85rem;color:#64748b;font-weight:600;">⚙️ 進階手動配對（無相機或 IT 人員專用）</summary>
+              <div style="margin-top:10px;">
+                <p class="hint-text">貼上 Node R 技師配對碼：</p>
+                <textarea id="relayPairInput" rows="2" class="mono-textarea" placeholder="貼上 Node R 技師配對碼..."></textarea>
+                <button type="button" id="claimRelayPairBtn" class="btn btn-primary btn-sm" style="margin:6px 0 12px;">✅ 立即完成配對</button>
 
-            <h2 data-i18n="importBossTitle">2. 匯入老闆端配對碼</h2>
-            <p class="hint-text" data-i18n="importBossDesc">貼上老闆端 Node B 產生的配對 JSON，以取得老闆加密/驗簽公鑰與中繼設定。</p>
-            <textarea id="bossPairingInput" rows="4" class="mono-textarea" placeholder='{"boss_verify_pub_key":"...","boss_encrypt_pub_key":"..."}'></textarea>
-            <button type="button" id="importBossBtn" class="btn btn-primary btn-sm" data-i18n="btnImportBoss">匯入並鎖定老闆公鑰</button>
+                <p class="hint-text" data-i18n="importBossDesc">或手動貼上老闆端配對碼：</p>
+                <textarea id="bossPairingInput" rows="2" class="mono-textarea" placeholder="貼上老闆端配對碼..."></textarea>
+                <button type="button" id="importBossBtn" class="btn btn-secondary btn-sm" style="margin-top:6px;" data-i18n="btnImportBoss">手動匯入老闆配對碼</button>
+              </div>
+            </details>
           </div>
         </div>
       </section>

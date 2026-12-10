@@ -300,7 +300,7 @@ function renderRecords() {
             ${r.note ? ` · ${escapeHtml(r.note)}` : ""}
             ${r.reversal_target_id ? ` · Target: ${escapeHtml(r.reversal_target_id)}` : ""}
           </div>
-          <div class="record-hash">對帳碼: <strong>${escapeHtml(r.verify_code || "")}</strong> · ID: ${r.record_id} · Hash: ${r.record_hash.slice(0, 12)}…</div>
+          <div class="record-hash">對帳碼: <strong>${escapeHtml(r.verify_code || "")}</strong> · 單號: ${escapeHtml(r.record_id)}</div>
         </div>
         <div class="record-right">
           <div class="record-price ${r.custom_price_cents < 0 ? "neg" : ""}">${fmtMoney(r.custom_price_cents)}</div>
@@ -375,10 +375,15 @@ function renderState() {
     document.getElementById("cfgBossWechat").value = p.boss_wechat || "";
   }
 
-  document.getElementById("metaVerifyPub").textContent = p.verify_pub_key;
-  document.getElementById("metaEncryptPub").textContent = p.encrypt_pub_key;
+  const vpEl = document.getElementById("metaVerifyPub");
+  if (vpEl) vpEl.textContent = p.verify_pub_key;
+  const epEl = document.getElementById("metaEncryptPub");
+  if (epEl) epEl.textContent = p.encrypt_pub_key;
   document.getElementById("metaBossStatus").textContent = p.boss_paired ? t("pairedYes") : t("pairedNo");
-  document.getElementById("metaClockOffset").textContent = `${p.clock_offset}s`;
+  const absOff = Math.abs(p.clock_offset || 0);
+  document.getElementById("metaClockOffset").textContent = absOff <= 60
+    ? (lang === "zh" ? `正常 (${p.clock_offset}s)` : `Synced (${p.clock_offset}s)`)
+    : (lang === "zh" ? `已自動補償 (${p.clock_offset}s)` : `Auto-compensated (${p.clock_offset}s)`);
 
   document.getElementById("myQrContainer").innerHTML = state.pairing.qr_svg || "";
   document.getElementById("myPairingJson").value = state.pairing.json;
@@ -577,13 +582,40 @@ document.getElementById("profileForm").addEventListener("submit", async (e) => {
 document.getElementById("pingRelayBtn").addEventListener("click", async () => {
   const box = document.getElementById("relayHealthResult");
   box.classList.remove("hidden");
-  box.textContent = "Checking...";
+  box.style.background = "#f1f5f9";
+  box.style.color = "#334155";
+  box.style.border = "1px solid #cbd5e1";
+  box.textContent = lang === "zh" ? "⏳ 正在測試與店內中繼機 (Node R) 的連線..." : "⏳ Testing connection to Store Relay (Node R)...";
   try {
     const res = await api("/api/node-a/health-relay");
-    box.textContent = JSON.stringify(res, null, 2);
+    if (res.reachable) {
+      const lat = res.latency_ms != null ? `${res.latency_ms} ms` : "OK";
+      const off = Number(res.clock_offset || 0);
+      const clockText = Math.abs(off) <= 60
+        ? (lang === "zh" ? "時鐘同步正常" : "Clock synced")
+        : (lang === "zh" ? `時差 ${off} 秒（已自動補償）` : `Clock offset ${off}s (auto-compensated)`);
+      box.style.background = "#dcfce7";
+      box.style.color = "#166534";
+      box.style.border = "1px solid #86efac";
+      box.innerHTML = lang === "zh"
+        ? `<strong>✅ 連線成功！店內中繼機運作正常</strong><br><small>回應速度：${escapeHtml(lat)} · ${escapeHtml(clockText)}</small>`
+        : `<strong>✅ Connected! Store Relay is online</strong><br><small>Latency: ${escapeHtml(lat)} · ${escapeHtml(clockText)}</small>`;
+    } else {
+      box.style.background = "#fee2e2";
+      box.style.color = "#991b1b";
+      box.style.border = "1px solid #fca5a5";
+      box.innerHTML = lang === "zh"
+        ? `<strong>❌ 無法連上店內中繼機 (Node R)</strong><br><small>請確認手機已連上店內 Wi-Fi，且櫃檯電腦／舊手機已開啟服務。</small>`
+        : `<strong>❌ Cannot reach Store Relay (Node R)</strong><br><small>Please check your store Wi-Fi and verify the relay device is running.</small>`;
+    }
     await loadState();
   } catch (err) {
-    box.textContent = err.message;
+    box.style.background = "#fee2e2";
+    box.style.color = "#991b1b";
+    box.style.border = "1px solid #fca5a5";
+    box.innerHTML = lang === "zh"
+      ? `<strong>❌ 連線測試失敗</strong><br><small>請確認手機已連上店內 Wi-Fi，且中繼位址設定正確。</small>`
+      : `<strong>❌ Connection test failed</strong><br><small>Please check Wi-Fi and the Node R address.</small>`;
   }
 });
 

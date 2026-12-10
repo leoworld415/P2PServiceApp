@@ -364,7 +364,7 @@ function renderTherapistsAndSettlements() {
           <div>
             <strong>${escapeHtml(th.therapist_name)}</strong> (${escapeHtml(th.device_id)})
             <span class="badge ${isAct ? "badge-green" : "badge-red"}">${th.status}</span>
-            <div style="font-size:0.72rem;color:#64748b;font-family:monospace">Ed25519: ${th.verify_pub_key.slice(0, 16)}… · X25519: ${(th.encrypt_pub_key || "").slice(0, 16)}…</div>
+            <div style="font-size:0.75rem;color:#64748b;">🔒 已綁定安全金鑰 · 已驗證序號 #${th.verified_seq_no}</div>
           </div>
           <button type="button" class="btn btn-sm ${isAct ? "btn-danger" : "btn-accent"}" data-action="toggle-device" data-id="${escapeHtml(th.device_id)}" data-status="${isAct ? "REVOKED" : "ACTIVE"}">
             ${isAct ? t("btnRevoke") : t("btnReactivate")}
